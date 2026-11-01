@@ -103,6 +103,11 @@ def rrRobotLogs(robotTelemetry):
                 print(message)
                 rr.log("logs", rr.TextLog(message, level=rr.TextLogLevel.ERROR))
 
+    headings = robotTelemetry.get("hdg", [0, 0, 0])
+    rr.log("robot/heading/target", rr.Scalars(headings[0]))
+    rr.log("robot/heading/yaw", rr.Scalars(headings[1]))
+    rr.log("robot/heading/correction", rr.Scalars(headings[2]))
+
 
 def get_controller_payload(controller_index=0):
     try:

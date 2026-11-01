@@ -26,8 +26,9 @@ void processController(String receivedInput);
 void OnDataSent(const wifi_tx_info_t *tx_info, esp_now_send_status_t status);
 void OnDataReceive(const esp_now_recv_info_t *recv_info, const uint8_t *incomingData, int len);
 
-void driveTrain_setSpeed(int imuFail = 0);
+void driveTrain_setSpeed(int imuFail = 0, float headingCorrection=0);
 void stopAll();
+float pidStraighten();
 
 bool setupCan();
 
@@ -49,9 +50,9 @@ unsigned long lastMessageTime = 0; // millis() when the last controller message 
 unsigned long lastTelemetry = 0;
 
 float TRVel = 0; float TLVel = 0; float BRVel = 0; float BLVel = 0;
-int KP = 0; int KI = 0; int KD = 0;
+float KP = 0; float KI = 0; float KD = 0; float pastError = 0;
 float transVel = 0; float transAngle = 0; float cmdRot = 0; float driveAngle = 0;
-float yaw = 0; float pitch = 0; float roll = 0; float heading = 0; float zeroOffset = 0;
+float rawYaw = 0; float currentYaw = 0; float pitch = 0; float roll = 0; float heading = 0; float zeroOffset = 0; float headingCorrection = 0; float headingTarget = 0;
 
 bool zeroYawCmd = false;       
 bool lastZeroYawCmd = false;   
@@ -119,8 +120,6 @@ void setup() {
     for ( int i = 0; i < sizeof(imuData); i++ ) {
     imuData[i] = 0;
     }
-    
-
 
     esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_LR);
 
@@ -244,9 +243,7 @@ void setup() {
     Serial.println("ODrives running!");
 
     while (!processIMU());
-    zeroOffset = yaw; // for field oriented drive
-
-    
+    zeroOffset = rawYaw; // for field oriented drive
 }
 
 void loop() {
@@ -275,11 +272,13 @@ void loop() {
         driveTrain_setSpeed(1); // if IMU messes up we gonna just do robot oriented drive
     } else {
         if (zeroYawCmd && !lastZeroYawCmd) {
-            zeroOffset = yaw;
-            Serial.println("yaw zeroed");
+            zeroOffset = rawYaw;
+            headingTarget = 0;
+            Serial.println("rawYaw zeroed");
         }
         lastZeroYawCmd = zeroYawCmd;
-        driveTrain_setSpeed(0);
+        headingCorrection = pidStraighten();
+        driveTrain_setSpeed(0, headingCorrection);
     }
 
     if (canLost) {
@@ -320,7 +319,7 @@ void loop() {
                 outgoingMessage += ",";
             }
         }
-        outgoingMessage += "]}";
+        outgoingMessage += "],\"hdg\":[" + String(headingTarget, 2) + "," + String(currentYaw, 2) + "," + String(headingCorrection, 2) + "]}";
 
         esp_err_t result = esp_now_send(masterAddress, (uint8_t*)outgoingMessage.c_str(), outgoingMessage.length() + 1);
         if (result != ESP_OK) {
@@ -342,27 +341,27 @@ void processMaster(String receivedInput) {
     transVel  = commands["transVel"];
     transAngle  = commands["transAngle"];
     cmdRot = commands["cmdRot"];
-    zeroYawCmd = commands["zeroYaw"] | false;
-    clearErrorsCmd = commands["clearErrors"] | false;
+    zeroYawCmd = commands["zeroYaw"];
+    clearErrorsCmd = commands["clearErrors"];
 
 }
 
 // --- motor control functions --- //
 
 
-void driveTrain_setSpeed(int imuFail) {
+void driveTrain_setSpeed(int imuFail, float headingCorrection) {
 
     if (imuFail) {
         driveAngle = transAngle;
     } else {
-        driveAngle = transAngle - ((yaw - zeroOffset) * PI / 180); // confirm if i need to yaw + zeroOffset instead
+        driveAngle = transAngle - ((rawYaw - zeroOffset) * PI / 180); // confirm if i need to rawYaw + zeroOffset instead
     }
 
 
-    float TLVel = transVel * sin(driveAngle) - cmdRot;
-    float TRVel = transVel * cos(driveAngle) + cmdRot;
-    float BLVel = transVel * cos(driveAngle) - cmdRot;
-    float BRVel = transVel * sin(driveAngle) + cmdRot;
+    float TLVel = transVel * sin(driveAngle) - cmdRot - headingCorrection;
+    float TRVel = transVel * cos(driveAngle) + cmdRot + headingCorrection;
+    float BLVel = transVel * cos(driveAngle) - cmdRot - headingCorrection;
+    float BRVel = transVel * sin(driveAngle) + cmdRot + headingCorrection;
 
     TRodrv1.setVelocity(-TRVel);
     TLodrv2.setVelocity(TLVel);
@@ -495,7 +494,7 @@ void handleDriveErrors() {
 /* --- IMU-based functions  --- */
 
 bool processIMU() {
-    // point the navX at the yaw register and tell it how many bytes we want
+    // point the navX at the rawYaw register and tell it how many bytes we want
     Wire.beginTransmission(NAVX_SENSOR_DEVICE_I2C_ADDRESS_7BIT);
     Wire.write(register_address);
     Wire.write(NUM_BYTES_TO_READ);
@@ -521,12 +520,12 @@ bool processIMU() {
     }
 
     // Decode received imuData to floating-point orientation values
-    yaw     = IMURegisters::decodeProtocolSignedHundredthsFloat((char *)&imuData[0]);
+    rawYaw     = IMURegisters::decodeProtocolSignedHundredthsFloat((char *)&imuData[0]);
     pitch   = IMURegisters::decodeProtocolSignedHundredthsFloat((char *)&imuData[2]);
     roll    = IMURegisters::decodeProtocolSignedHundredthsFloat((char *)&imuData[4]);
     heading = IMURegisters::decodeProtocolUnsignedHundredthsFloat((char *)&imuData[6]);
-    Serial.print("yaw:  ");
-    Serial.print(yaw,2);
+    Serial.print("rawYaw:  ");
+    Serial.print(rawYaw,2);
     Serial.print("  pitch:  ");
     Serial.print(pitch,2);
     Serial.print("  roll:  ");
@@ -537,4 +536,27 @@ bool processIMU() {
     return true;
 }
 
+float pidStraighten() {
+    currentYaw = rawYaw - zeroOffset;
+    if (currentYaw > 180)  { 
+        currentYaw -= 360; 
+    }
+    if (currentYaw < -180) {
+        currentYaw += 360; 
+    }
+
+    if (transVel == 0 || cmdRot != 0) { // if stop moving 
+        headingTarget = currentYaw;
+    }
+
+    float currentError = headingTarget - currentYaw;
+    if (currentError > 180)  { 
+        currentError -= 360; 
+    }
+    if (currentError < -180) { 
+        currentError += 360; 
+        }
+    pastError = currentError;
+    return (KP*currentError + KD*(currentError - pastError));
+};
 
