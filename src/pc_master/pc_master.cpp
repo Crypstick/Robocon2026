@@ -60,7 +60,7 @@ void sendLog(const char *fmt, ...) {
 }
 
 // The C side of COBS / CRC can't be tested on the PC (no host compiler), so check it here at every boot
-// with the same vectors as `py pc/protocol.py --selftest`.
+// with the same vectors as `py src/protocol.py --selftest`.
 bool selfTest() {
     if (proto::crc16((const uint8_t *)"123456789", 9) != 0x29B1) return false;
     const uint8_t sample[] = {0x11, 0x22, 0x00, 0x33};

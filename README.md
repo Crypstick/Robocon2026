@@ -107,7 +107,7 @@ setting up motor wires
 
 ## software setup
 ### pc (python)
-pc side python scripts live in `pc/`. the pc side python script is unfortunately **windows only** (blame kevin why he use xinput)  
+pc side python scripts live in `src/`, next to the firmware folders (pioarduino only compiles c/c++, so it ignores them). the pc side python script is unfortunately **windows only** (blame kevin why he use xinput)  
 you have to build the virtual enviroment before launching scripts to make sure you have all the dependences (odrive, pyserial, [XInput-Python](https://github.com/Zuzu-Typ/XInput-Python/tree/master))
 1. launch terminal in this ```Robocon2026``` folder
 2. type the following
@@ -119,21 +119,21 @@ you have to build the virtual enviroment before launching scripts to make sure y
 
 3. run the controller (with `pc_master` firmware on the esp32 plugged into the pc)
     ```powershell
-    py pc/esp32_controller_armSeqTest.py
+    py src/esp32_controller_armSeqTest.py
     ```
-    check the binary protocol anytime with `py pc/protocol.py --selftest`
+    check the binary protocol anytime with `py src/protocol.py --selftest`
 
 ### firmware (pioarduino)
 all esp32 code is one pioarduino project: `platformio.ini` at the repo root, with one env per board.
 
 | env | folder | flashed to |
 |---|---|---|
-| `pc_master` | `firmware/pc_master/` | the esp32 wired to the pc (ESP-NOW <-> serial relay) |
-| `robot_slave` | `firmware/robot_slave/` | the esp32 on the robot |
-| `servo_set_id` | `firmware/servo_set_id/` | the robot board, only when setting a new HX-30HM servo id. re-flash `robot_slave` after |
-| `servo_json_bridge` | `firmware/servo_json_bridge/` | a bench esp32 wired to the servos, driven by `pc/arm_control.py` (json over usb serial) |
+| `pc_master` | `src/pc_master/` | the esp32 wired to the pc (ESP-NOW <-> serial relay) |
+| `robot_slave` | `src/robot_slave/` | the esp32 on the robot |
+| `servo_set_id` | `src/servo_set_id/` | the robot board, only when setting a new HX-30HM servo id. re-flash `robot_slave` after |
+| `servo_json_bridge` | `src/servo_json_bridge/` | a bench esp32 wired to the servos, driven by `src/arm_control.py` (json over usb serial) |
 
-shared code: `lib/protocol/protocol.h` (one copy, used by both firmwares, mirrored by `pc/protocol.py`), `lib/HX_30HM/`, `lib/navX/`. ODriveArduino v0.10.9 is downloaded automatically. you do **not** need anything in `Documents\Arduino\libraries`.
+shared code: `lib/protocol/protocol.h` (one copy, used by both firmwares, mirrored by `src/protocol.py`), `lib/HX_30HM/`, `lib/navX/`. ODriveArduino v0.10.9 is downloaded automatically. you do **not** need anything in `Documents\Arduino\libraries`.
 the platform is pinned to pioarduino `55.03.313` = arduino-esp32 core **3.3.13**. change it in one place (`[env]` in `platformio.ini`) and test on the robot before committing.
 
 **new clone? follow [SETUP.md](SETUP.md)** (install, first build, COM ports, flashing, troubleshooting).

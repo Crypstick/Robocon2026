@@ -6,19 +6,19 @@ How the Robocon2026 sketches were moved from the Arduino IDE to pioarduino (Nov 
 
 ```
 before (Arduino IDE)                              after (pioarduino)
-src/roboconPCMaster_bin/                          firmware/pc_master/pc_master.cpp
+src/roboconPCMaster_bin/                          src/pc_master/pc_master.cpp
     roboconPCMaster_bin.ino  ──────────────────►
     protocol.h  ─┐                                lib/protocol/protocol.h   (one copy)
-src/RoboconRobotSlave_armSeqTest/                 firmware/robot_slave/robot_slave.cpp
+src/RoboconRobotSlave_armSeqTest/                 src/robot_slave/robot_slave.cpp
     RoboconRobotSlave_armSeqTest.ino  ─────────►
     protocol.h  ─┘ (identical duplicate, deleted)
-src/debuggingServoSoftwares/servo_set_id.ino ──►  firmware/servo_set_id/servo_set_id.cpp
-~/Arduino/servo_json_bridge/*.ino  ────────────►  firmware/servo_json_bridge/servo_json_bridge.cpp
+src/debuggingServoSoftwares/servo_set_id.ino ──►  src/servo_set_id/servo_set_id.cpp
+~/Arduino/servo_json_bridge/*.ino  ────────────►  src/servo_json_bridge/servo_json_bridge.cpp
 ~/Arduino/libraries/HX_30M/  ──────────────────►  lib/HX_30HM/      (copied, stray .ino dropped)
 ~/Arduino/libraries/navX_I2C/*.h  ─────────────►  lib/navX/         (only the 3 headers)
 ~/Arduino/libraries/ODriveArduino/  ───────────►  lib_deps: git tag v0.10.9 (identical to the local copy)
 ~/Arduino/libraries/ArduinoJson/ (7.4.3)  ─────►  lib_deps: bblanchon/ArduinoJson@7.4.3
-src/*.py, ~/Arduino/servo_json_bridge/*.py  ───►  pc/
+src/*.py, ~/Arduino/servo_json_bridge/*.py  ───►  src/*.py  (loose, next to the firmware folders)
 old JSON sketches, prototype  ─────────────────►  legacy/   (still .ino, not built)
 Arduino IDE: ESP32 Dev Module, core 3.3.12  ───►  platformio.ini: board = esp32dev, pioarduino 55.03.313 (core 3.3.13)
 ```
@@ -29,11 +29,11 @@ Arduino IDE: ESP32 Dev Module, core 3.3.12  ───►  platformio.ini: board 
 |---|---|
 | **One project, one env per firmware** (not one project per firmware) | Same chip, core and protocol. The platform pin lives in one place, and `protocol.h` is shared through `lib/` automatically. |
 | **Full switch to `.cpp`**, no dual Arduino IDE support | Two build systems means two sets of library versions and board settings that drift apart. |
-| **Folder name = env name = file name** (`firmware/robot_slave/robot_slave.cpp`) | Three tabs called `main.cpp` are unreadable, and so is `main.cpp:412` in an error. |
+| **Folder name = env name = file name** (`src/robot_slave/robot_slave.cpp`) | Three tabs called `main.cpp` are unreadable, and so is `main.cpp:412` in an error. |
 | **Vendor libraries with no upstream** (`lib/`), **pin the ones that have one** (`lib_deps`) | A clone builds with exactly the tested code, and needs nothing from anyone's `Documents\Arduino\libraries`. |
 | **Pin the platform URL** (not `platform = espressif32`) | Unpinned means stock PlatformIO (core 2.0.17), which can't build this code. A pin means everyone builds with the same core. |
 | **COM ports in a gitignored `platformio_override.ini`** | COM numbers differ per PC. Committing them means endless "fix my port" commits. |
-| **Pure renames committed first, edits after** | `git log --follow firmware/robot_slave/robot_slave.cpp` traces back through the `.ino` history. |
+| **Pure renames committed first, edits after** | `git log --follow src/robot_slave/robot_slave.cpp` traces back through the `.ino` history. |
 
 ## How it was done, step by step
 
@@ -45,7 +45,7 @@ Arduino IDE: ESP32 Dev Module, core 3.3.12  ───►  platformio.ini: board 
    - no upstream (vendor zip, example sketch) → copy only the `.h`/`.cpp` into `lib/<Name>/`.
 5. **Write `platformio.ini`.** Shared settings go in `[env]`, and each firmware gets `[env:name]` with `build_src_filter = +<name/>`.
 6. **Make each `.cpp` valid C++** (see the recipe below).
-7. **Fix paths** in comments, docs and Python that pointed at the old `src/...` locations. `pc/protocol.py --selftest` was changed to read the single `lib/protocol/protocol.h`.
+7. **Fix paths** in comments, docs and Python that pointed at the old locations. `src/protocol.py --selftest` was changed to read the single `lib/protocol/protocol.h`.
 8. **Build every env.** Then compare sizes with the Arduino IDE's "Sketch uses …" lines (see below).
 9. **Hardware test**, then merge.
 
@@ -55,10 +55,10 @@ Example: a sketch `~/Arduino/my_tool/my_tool.ino` that uses `SomeLib`.
 
 1. **Create the folder and copy the sketch** (use `git mv` instead if it's already in the repo):
    ```powershell
-   mkdir firmware\my_tool
-   copy $HOME\Arduino\my_tool\my_tool.ino firmware\my_tool\my_tool.cpp
+   mkdir src\my_tool
+   copy $HOME\Arduino\my_tool\my_tool.ino src\my_tool\my_tool.cpp
    ```
-   Extra `.h`/`.cpp` files from the sketch folder go into the same `firmware/my_tool/` folder. Files used by several firmwares go into `lib/<name>/`.
+   Extra `.h`/`.cpp` files from the sketch folder go into the same `src/my_tool/` folder. Files used by several firmwares go into `lib/<name>/`.
 
 2. **Add `#include <Arduino.h>`** as the first include of the `.cpp`. The IDE added it invisibly.
 

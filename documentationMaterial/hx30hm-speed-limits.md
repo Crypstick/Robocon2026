@@ -2,8 +2,8 @@
 
 Covers:
 - `C:\Users\kevin\Arduino\libraries\HX_30M\` (`HX_30HM.cpp`, `HX_30HM_Def.h`)
-- `pc/esp32_controller_armSeqTest.py` (arm poses, `arm_clamp_speed`)
-- `firmware/robot_slave/` (calls `sync_write_pos_ex`)
+- `src/esp32_controller_armSeqTest.py` (arm poses, `arm_clamp_speed`)
+- `src/robot_slave/` (calls `sync_write_pos_ex`)
 
 Researched 25 Nov 2026. Nothing was written to a servo; no code was changed. **Inference** marks anything not stated in a source.
 

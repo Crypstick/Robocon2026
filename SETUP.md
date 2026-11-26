@@ -46,14 +46,14 @@ If you skip this, PlatformIO auto-detects the port. That's fine with one board p
 
 ## 5. Flash the boards
 
-There are three firmwares, one env each:
+There are four firmwares, one env each:
 
 | env | flash it to | when |
 |---|---|---|
 | `pc_master` | the ESP32 plugged into the PC | always |
 | `robot_slave` | the ESP32 on the robot | always |
 | `servo_set_id` | the robot ESP32 | only to give a new HX-30HM servo its ID, then re-flash `robot_slave` |
-| `servo_json_bridge` | an ESP32 wired to the servos on the bench | servo testing with `py pc/arm_control.py` (set `SERIAL_PORT` at the top of that script) |
+| `servo_json_bridge` | an ESP32 wired to the servos on the bench | servo testing with `py src/arm_control.py` (set `SERIAL_PORT` at the top of that script) |
 
 To flash: pick the env in the status bar, then click **Upload** (→).
 
@@ -77,8 +77,8 @@ From the `Robocon2026` folder:
 py -m venv .venv
 .venv\Scripts\activate
 py -m pip install -r requirements.txt
-py pc/protocol.py --selftest                # should end with "protocol selftest: OK"
-py pc/esp32_controller_armSeqTest.py        # needs pc_master flashed and plugged in
+py src/protocol.py --selftest                # should end with "protocol selftest: OK"
+py src/esp32_controller_armSeqTest.py        # needs pc_master flashed and plugged in
 ```
 
 ## Where things are
@@ -86,10 +86,10 @@ py pc/esp32_controller_armSeqTest.py        # needs pc_master flashed and plugge
 ```
 platformio.ini                  build config: platform pin, board, envs
 platformio_override.ini         your COM ports (you create it, gitignored)
-firmware/<env>/<env>.cpp        the three firmwares
-lib/protocol/protocol.h         binary protocol shared by both firmwares (mirror: pc/protocol.py)
+src/<env>/<env>.cpp             the four firmwares, one folder each
+lib/protocol/protocol.h         binary protocol shared by both firmwares (mirror: src/protocol.py)
 lib/HX_30HM/, lib/navX/         vendored libraries
-pc/                             PC-side Python
+src/*.py                        PC-side Python (pioarduino ignores it)
 legacy/                         old Arduino IDE sketches, not built
 documentationMaterial/          protocol spec, servo notes, motor specs
 ```
@@ -105,7 +105,7 @@ documentationMaterial/          protocol spec, servo notes, motor specs
 | Upload: `Failed to connect` / `Wrong boot mode` | Hold the board's **BOOT** button while the upload starts. Check that `platformio_override.ini` points at that board's port. |
 | Upload went to the wrong board | Set `upload_port` for each env in `platformio_override.ini` (step 4). |
 | `could not open port COMx: Access is denied` | Something else has the port open: a serial monitor, the Python script, or the Arduino IDE. Close it. |
-| Robot boot-loops with `invalid header: 0xffffffff` | A device is holding GPIO12 at boot. See the pin comments at the top of `firmware/robot_slave/robot_slave.cpp`. |
+| Robot boot-loops with `invalid header: 0xffffffff` | A device is holding GPIO12 at boot. See the pin comments at the top of `src/robot_slave/robot_slave.cpp`. |
 
 ## Changing the core version
 

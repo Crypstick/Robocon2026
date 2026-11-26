@@ -1,11 +1,11 @@
-"""Binary messaging between the PC, the wired ESP32 (firmware/pc_master) and the robot (firmware/robot_slave).
+"""Binary messaging between the PC, the wired ESP32 (src/pc_master) and the robot (src/robot_slave).
 
 Mirror of protocol.h (keep them in step). Spec + sources: documentationMaterial/espnow-messaging.md
 
 Radio packet (<= 250 B):  [ver u8][seq u8] + records [type u8][len u8][payload]
 Serial frame (PC<->master): COBS(packet + CRC-16/CCITT-FALSE, little-endian) + b"\\x00"
 
-    py pc/protocol.py --selftest
+    py src/protocol.py --selftest
 """
 import binascii
 import struct

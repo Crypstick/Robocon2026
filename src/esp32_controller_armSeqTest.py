@@ -10,7 +10,7 @@ import logging
 import random
 from rerun.encodings import Angle, RotationAxisAngle
 
-import protocol as proto   # binary messages (pc/protocol.py, mirrors lib/protocol/protocol.h); needs firmware/pc_master
+import protocol as proto   # binary messages (src/protocol.py, mirrors lib/protocol/protocol.h); needs src/pc_master
 
 # Signals a clean Ctrl+C shutdown from outside
 stop_event = threading.Event()
