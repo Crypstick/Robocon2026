@@ -109,6 +109,6 @@ documentationMaterial/          protocol spec, servo notes, motor specs
 
 ## Changing the core version
 
-The platform is pinned in one place: `platform = ...` under `[env]` in `platformio.ini`. To upgrade, change that URL, build all three envs, **test on the robot**, and only then commit.
+The platform is pinned in one place: `platform = ...` under `[env]` in `platformio.ini`. To upgrade, change that URL, build every env, **test on the robot**, and only then commit.
 
 Porting another Arduino IDE sketch? See [documentationMaterial/porting-to-pioarduino.md](documentationMaterial/porting-to-pioarduino.md).
