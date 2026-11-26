@@ -15,7 +15,6 @@ MOVE_INTERVAL = 0.01  # Seconds between movements
 
 current_angle = 0
 
-# ===== CONNECT ESP32 =====
 try:
     esp32 = serial.Serial(COM_PORT, BAUD_RATE, timeout=0.1)
     time.sleep(2)

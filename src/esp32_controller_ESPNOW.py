@@ -25,9 +25,9 @@ startTime = time.time()
 # --- Robot Variables ---
 MAX_TRANS_SPEED = 4
 MAX_ROT_SPEED = 2
-KP = 1
+KP = 0.01
 KI = 1
-KD = 1
+KD = 0
 
 # in order of indexing
 BUTTON_ORDER = [
@@ -39,6 +39,7 @@ BUTTON_ORDER = [
 
 ZERO_YAW_BUTTON = "BACK" #view button on the left
 CLEAR_ERRORS_BUTTON = "START" #menu button on the right
+
 
 ODRIVE_ERRORS = {
     0x00000001: "INITIALIZING",
@@ -64,9 +65,14 @@ ODRIVE_ERRORS = {
     0x10000000: "THERMISTOR_DISCONNECTED",
     0x40000000: "CALIBRATION_ERROR",
 }
-
+armPos1 = 0
+armPos2 = 0
+armPos3 = 0
+armPos4 = 0
+armPos5 = 0
 MOTOR_NAMES = ["TRodrv1", "TLodrv2", "BLodrv3", "BRodrv4"]
 lastErrors = [0, 0, 0, 0]
+armPositions = [armPos1, armPos2, armPos3, armPos4, armPos5]
 
 controllerConnected = False
 
@@ -128,18 +134,8 @@ def get_controller_payload(controller_index=0):
     #   5 BACK           13 Y
     #   6 LEFT_THUMB
     #   7 RIGHT_THUMB
-    '''
-    dpadUp         = buttons[0]
-    dpadDown       = buttons[1]
-    dpadLeft       = buttons[2]
-    dpadRight      = buttons[3]
-    leftShoulder   = buttons[8]
-    rightShoulder  = buttons[9]
-    buttonA        = buttons[10]
-    buttonB        = buttons[11]
-    buttonX        = buttons[12]
-    buttonY        = buttons[13]
-'''
+    leftShoulder   = buttons["LEFT_SHOULDER"]
+    rightShoulder  = buttons["RIGHT_SHOULDER"]
     # joysticks = [[left_x, left_y], [right_x, right_y]]
     #deadzone implementation
     leftX = thumbs[0][0] if abs(thumbs[0][0]) > 0.08 else 0
@@ -178,6 +174,12 @@ def get_controller_payload(controller_index=0):
     if buttons[ZERO_YAW_BUTTON]:
         set_vibration(0, 3000, 3000)
 
+    if leftShoulder:
+        print("leftShoulder")
+
+    if rightShoulder:
+        buttons[""]
+
     
     payload = {
         "KP": KP,
@@ -189,6 +191,7 @@ def get_controller_payload(controller_index=0):
         "buttons": button_states,
         "zeroYaw": buttons[ZERO_YAW_BUTTON],
         "clearErrors": buttons[CLEAR_ERRORS_BUTTON],
+        "armPos": armPositions;
         # "triggers": [round(triggers[0], 3), round(triggers[1], 3)],
     }
         # compact JSON + newline as message delimiter
