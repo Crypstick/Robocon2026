@@ -55,6 +55,20 @@ bool putClosedLoops();
 
 void handleDriveErrors();
 
+bool processIMU();
+void imuBusRecover();
+void imuDebugPrint();
+
+void armReceive(const proto::ArmTargetHead &h, const uint8_t *servos);
+void armReceiveConfig(const uint8_t *ids, uint8_t count, const proto::ArmConfigTail &tail);
+void armApply();
+void armApplyConfig();
+void armTorqueOn();
+void armFreeze();
+void armDebugPrint();
+void armDebugPoll();
+int16_t armFromSignMag(uint16_t raw);
+
 
 
 // --- variable declarations --- //

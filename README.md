@@ -133,7 +133,7 @@ all esp32 code is one pioarduino project: `platformio.ini` at the repo root, wit
 | `servo_set_id` | `firmware/servo_set_id/` | the robot board, only when setting a new HX-30HM servo id. re-flash `robot_slave` after |
 
 shared code: `lib/protocol/protocol.h` (one copy, used by both firmwares, mirrored by `pc/protocol.py`), `lib/HX_30HM/`, `lib/navX/`. ODriveArduino v0.10.9 is downloaded automatically. you do **not** need anything in `Documents\Arduino\libraries`.
-the platform is pinned to pioarduino `55.03.312-1` = arduino-esp32 core **3.3.12**. change it in one place (`[env]` in `platformio.ini`) and test on the robot before committing.
+the platform is pinned to pioarduino `55.03.313` = arduino-esp32 core **3.3.13**. change it in one place (`[env]` in `platformio.ini`) and test on the robot before committing.
 
 first time setup
 1. in vscode, install the **pioarduino IDE** extension (`pioarduino.pioarduino-ide`). vscode suggests it when you open this folder.
