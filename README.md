@@ -131,6 +131,7 @@ all esp32 code is one pioarduino project: `platformio.ini` at the repo root, wit
 | `pc_master` | `firmware/pc_master/` | the esp32 wired to the pc (ESP-NOW <-> serial relay) |
 | `robot_slave` | `firmware/robot_slave/` | the esp32 on the robot |
 | `servo_set_id` | `firmware/servo_set_id/` | the robot board, only when setting a new HX-30HM servo id. re-flash `robot_slave` after |
+| `servo_json_bridge` | `firmware/servo_json_bridge/` | a bench esp32 wired to the servos, driven by `pc/arm_control.py` (json over usb serial) |
 
 shared code: `lib/protocol/protocol.h` (one copy, used by both firmwares, mirrored by `pc/protocol.py`), `lib/HX_30HM/`, `lib/navX/`. ODriveArduino v0.10.9 is downloaded automatically. you do **not** need anything in `Documents\Arduino\libraries`.
 the platform is pinned to pioarduino `55.03.313` = arduino-esp32 core **3.3.13**. change it in one place (`[env]` in `platformio.ini`) and test on the robot before committing.

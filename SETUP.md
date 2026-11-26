@@ -53,10 +53,11 @@ There are three firmwares, one env each:
 | `pc_master` | the ESP32 plugged into the PC | always |
 | `robot_slave` | the ESP32 on the robot | always |
 | `servo_set_id` | the robot ESP32 | only to give a new HX-30HM servo its ID, then re-flash `robot_slave` |
+| `servo_json_bridge` | an ESP32 wired to the servos on the bench | servo testing with `py pc/arm_control.py` (set `SERIAL_PORT` at the top of that script) |
 
 To flash: pick the env in the status bar, then click **Upload** (→).
 
-> ⚠️ Always pick **one** env. "Upload all" flashes all three in a row, and `servo_set_id` lands on top of the robot firmware.
+> ⚠️ Always pick **one** env. "Upload all" flashes every env in a row, and `servo_set_id` lands on top of the robot firmware.
 
 The serial monitor (🔌 in the status bar) opens at 115200 baud and decodes crash backtraces into file:line. On `pc_master` the monitor shows garbage: that board talks binary to the PC, and the Python script is its monitor.
 
