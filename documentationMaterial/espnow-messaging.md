@@ -1,12 +1,12 @@
 # Robot link: binary ESP-NOW messaging + BusLinker / navX2 fixes
 
 Covers:
-- `src/protocol.py` and `src/*/protocol.h`
-- `src/RoboconRobotSlave_armSeqTest/` (robot)
-- `src/roboconPCMaster_bin/` (ESP32 wired to the PC)
-- `src/esp32_controller_armSeqTest.py` (PC)
+- `pc/protocol.py` and `lib/protocol/protocol.h`
+- `firmware/robot_slave/` (robot)
+- `firmware/pc_master/` (ESP32 wired to the PC)
+- `pc/esp32_controller_armSeqTest.py` (PC)
 
-The older JSON pair (`src/RoboconRobotSlave`, `src/roboconPCMaster`, `esp32_controller_ESPNOW.py`) is unchanged. **It needs the old master firmware**, because only one master can be flashed at a time.
+The older JSON pair (`legacy/RoboconRobotSlave`, `legacy/roboconPCMaster`, `pc/esp32_controller_ESPNOW.py`) is unchanged. **It needs the old master firmware**, because only one master can be flashed at a time.
 
 Researched 25 Nov 2026 against arduino-esp32 core 3.3.12 (ESP-IDF 5.5.5) and ArduinoJson 7.4.3, as installed on Kevin's PC.
 
@@ -59,7 +59,7 @@ Researched 25 Nov 2026 against arduino-esp32 core 3.3.12 (ESP-IDF 5.5.5) and Ard
 3. Add the matching `struct.Struct('<…')` to `protocol.py`.
 4. Handle it in the robot's `handlePacket()`.
 
-The master never needs changing. `py src/protocol.py --selftest` checks that the round trip, COBS edge cases and CRC all work, that the worst case is ≤ 250 B, that the two `protocol.h` copies are identical, and that the struct sizes match. The master also re-checks COBS and CRC at every boot and reports "selftest OK/FAILED" as a LOG record, because the C code can't be run on the PC.
+The master never needs changing. `py pc/protocol.py --selftest` checks that the round trip, COBS edge cases and CRC all work, that the worst case is ≤ 250 B, and that the struct sizes match. The master also re-checks COBS and CRC at every boot and reports "selftest OK/FAILED" as a LOG record, because the C code can't be run on the PC.
 
 ## 3. BusLinker on GPIO12 → boot loop
 
@@ -104,9 +104,9 @@ The robot now reports which code it got. It shows in telemetry `imuErr` (rerun `
 ## 5. Bring-up checklist
 
 1. Rewire RX 12 → 27, measure the TX level, add the I2C pull-ups.
-2. Flash `RoboconRobotSlave_armSeqTest`. It should boot with `boot:0x13` and no "invalid header" while the BusLinker is connected.
-3. Flash `roboconPCMaster_bin`. The PC script should print `[master] master boot … selftest OK` and `[master] Ready`.
-4. Run `py src/protocol.py --selftest`, then the controller script:
+2. Flash `robot_slave`. It should boot with `boot:0x13` and no "invalid header" while the BusLinker is connected.
+3. Flash `pc_master`. The PC script should print `[master] master boot … selftest OK` and `[master] Ready`.
+4. Run `py pc/protocol.py --selftest`, then the controller script:
    - Telemetry appears in rerun.
    - A shoulder press moves the arm, and the resends stop once the robot acks.
    - D-pad down is the e-stop.

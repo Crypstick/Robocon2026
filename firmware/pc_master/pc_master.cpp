@@ -3,7 +3,8 @@
 //   PC <--serial: COBS(packet+CRC)+0x00-- here <--ESP-NOW: packet-- robot
 // It never looks inside the packets, so message changes only touch protocol.h / protocol.py and the robot.
 // Its own messages (counters, send errors) go to the PC as LOG records, so the serial stream stays binary.
-// The JSON version for the older RoboconRobotSlave is still in src/roboconPCMaster.
+// The JSON version for the older RoboconRobotSlave is in legacy/roboconPCMaster.
+#include <Arduino.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <WiFi.h>
@@ -59,7 +60,7 @@ void sendLog(const char *fmt, ...) {
 }
 
 // The C side of COBS / CRC can't be tested on the PC (no host compiler), so check it here at every boot
-// with the same vectors as `py src/protocol.py --selftest`.
+// with the same vectors as `py pc/protocol.py --selftest`.
 bool selfTest() {
     if (proto::crc16((const uint8_t *)"123456789", 9) != 0x29B1) return false;
     const uint8_t sample[] = {0x11, 0x22, 0x00, 0x33};

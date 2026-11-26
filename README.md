@@ -22,7 +22,7 @@ setting up motor wires
 
 
 ### motor config
-1. use the odrive [gui](https://gui.odriverobotics.com/configuration) (which is just a nicer version of odrivetool, which can also be found in the venv of src)
+1. use the odrive [gui](https://gui.odriverobotics.com/configuration) (which is just a nicer version of odrivetool, which can also be found in the venv, `.venv`)
 2. in the power source tab
     - DC bus overvoltage level = 18v (what is the maximum voltage our battery should be at)
     - DC bus undervoltage level = 12v (what is the minimum voltage our battery should be at)
@@ -106,7 +106,8 @@ setting up motor wires
 
 
 ## software setup
-pc side python script is unfortunately **windows only** (blame kevin why he use xinput)  
+### pc (python)
+pc side python scripts live in `pc/`. the pc side python script is unfortunately **windows only** (blame kevin why he use xinput)  
 you have to build the virtual enviroment before launching scripts to make sure you have all the dependences (odrive, pyserial, [XInput-Python](https://github.com/Zuzu-Typ/XInput-Python/tree/master))
 1. launch terminal in this ```Robocon2026``` folder
 2. type the following
@@ -115,3 +116,36 @@ you have to build the virtual enviroment before launching scripts to make sure y
     .venv\Scripts\activate
     py -m pip install -r requirements.txt
     ```
+
+3. run the controller (with `pc_master` firmware on the esp32 plugged into the pc)
+    ```powershell
+    py pc/esp32_controller_armSeqTest.py
+    ```
+    check the binary protocol anytime with `py pc/protocol.py --selftest`
+
+### firmware (pioarduino)
+all esp32 code is one pioarduino project: `platformio.ini` at the repo root, with one env per board.
+
+| env | folder | flashed to |
+|---|---|---|
+| `pc_master` | `firmware/pc_master/` | the esp32 wired to the pc (ESP-NOW <-> serial relay) |
+| `robot_slave` | `firmware/robot_slave/` | the esp32 on the robot |
+| `servo_set_id` | `firmware/servo_set_id/` | the robot board, only when setting a new HX-30HM servo id. re-flash `robot_slave` after |
+
+shared code: `lib/protocol/protocol.h` (one copy, used by both firmwares, mirrored by `pc/protocol.py`), `lib/HX_30HM/`, `lib/navX/`. ODriveArduino v0.10.9 is downloaded automatically. you do **not** need anything in `Documents\Arduino\libraries`.
+the platform is pinned to pioarduino `55.03.312-1` = arduino-esp32 core **3.3.12**. change it in one place (`[env]` in `platformio.ini`) and test on the robot before committing.
+
+first time setup
+1. in vscode, install the **pioarduino IDE** extension (`pioarduino.pioarduino-ide`). vscode suggests it when you open this folder.
+2. if you have the official **PlatformIO IDE** extension, **uninstall it**. the two fight over the same commands and the same `~/.platformio` folder.
+3. open the `Robocon2026` folder. the first build downloads the platform and toolchain (a few minutes).
+4. copy `platformio_override.example.ini` to `platformio_override.ini` and set your COM ports. the file explains how to find them. it is gitignored because everyone's COM numbers are different.
+
+building / uploading
+1. pick the env in the vscode status bar (bottom, `env:...`)
+2. click build (check mark) or upload (arrow). serial monitor (plug) opens at 115200 with crash backtraces decoded.
+3. or from the pioarduino terminal: `pio run -e robot_slave -t upload`, `pio device monitor -e robot_slave`
+
+notes
+- `pc_master` talks binary to the pc, so its serial monitor shows garbage. that is expected; the python script is its monitor.
+- old arduino IDE sketches (json protocol pair, servo prototype) are in `legacy/`. they are not built by pioarduino.

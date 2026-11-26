@@ -1,11 +1,11 @@
-"""Binary messaging between the PC, the wired ESP32 (roboconPCMaster_bin) and the robot (RoboconRobotSlave_armSeqTest).
+"""Binary messaging between the PC, the wired ESP32 (firmware/pc_master) and the robot (firmware/robot_slave).
 
 Mirror of protocol.h (keep them in step). Spec + sources: documentationMaterial/espnow-messaging.md
 
 Radio packet (<= 250 B):  [ver u8][seq u8] + records [type u8][len u8][payload]
 Serial frame (PC<->master): COBS(packet + CRC-16/CCITT-FALSE, little-endian) + b"\\x00"
 
-    py src/protocol.py --selftest
+    py pc/protocol.py --selftest
 """
 import binascii
 import struct
@@ -225,12 +225,9 @@ def _selftest():
     got = list(fr.feed(b"ets Jul 29 2019 boot text\r\n\x00" + bytes(bad) + frame(tpkt) + frame(pkt)))
     assert got == [tpkt, pkt] and fr.bad == 2, (len(got), fr.bad)
 
-    # the two protocol.h copies must be identical, and their struct sizes must match this file
-    src = Path(__file__).resolve().parent
-    a = src / "RoboconRobotSlave_armSeqTest" / "protocol.h"
-    b = src / "roboconPCMaster_bin" / "protocol.h"
-    assert a.read_bytes() == b.read_bytes(), "protocol.h copies differ"
-    h = a.read_text()
+    # the shared protocol.h struct sizes must match this file
+    protocol_h = Path(__file__).resolve().parent.parent / "lib" / "protocol" / "protocol.h"
+    h = protocol_h.read_text()
     for name, size in (("Cmd", 15), ("ArmTargetHead", 5), ("ArmServo", 5), ("ArmConfigTail", 16), ("Telem", 52)):
         assert f"sizeof({name}) == {size}" in h, f"protocol.h static_assert for {name} != {size}"
     print("protocol selftest: OK")

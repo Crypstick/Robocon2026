@@ -1,8 +1,7 @@
-// protocol.h - binary messaging between the PC, the wired ESP32 (roboconPCMaster_bin) and the robot
-// (RoboconRobotSlave_armSeqTest). Mirror: src/protocol.py. Spec + sources: documentationMaterial/espnow-messaging.md
+// protocol.h - binary messaging between the PC, the wired ESP32 (firmware/pc_master) and the robot
+// (firmware/robot_slave). Mirror: pc/protocol.py. Spec + sources: documentationMaterial/espnow-messaging.md
 //
-// KEEP THE TWO COPIES IDENTICAL (src/RoboconRobotSlave_armSeqTest/protocol.h and src/roboconPCMaster_bin/protocol.h);
-// `py src/protocol.py --selftest` checks this.
+// One copy, shared by both firmware envs through lib/. `py pc/protocol.py --selftest` checks the struct sizes match.
 //
 // Radio packet (one esp_now_send, <= 250 B):  [ver u8][seq u8] then records [type u8][len u8][payload len B] ...
 //   Unknown record types are skipped using len, so an older robot ignores record types it doesn't know.

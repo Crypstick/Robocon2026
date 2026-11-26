@@ -1,2 +1,9 @@
 .venv
 __pycache__/
+
+# pioarduino
+.pio/
+platformio_override.ini
+.vscode/c_cpp_properties.json
+.vscode/launch.json
+.vscode/ipch

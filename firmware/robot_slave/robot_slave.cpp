@@ -1,3 +1,4 @@
+#include <Arduino.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <WiFi.h>
@@ -19,7 +20,7 @@
 #include "freertos/queue.h"
 #include <atomic>
 
-#include "protocol.h"   // binary messages, shared with roboconPCMaster_bin and src/protocol.py
+#include "protocol.h"   // binary messages, shared with pc_master and pc/protocol.py (lib/protocol/)
 
 // BusLinker serial. RX must NOT be GPIO12: it is a strapping pin (MTDI), and the BusLinker TX idling high at
 // reset selects 1.8 V flash -> boot loop "invalid header: 0xffffffff". GPIO27 sits directly above GPIO14.

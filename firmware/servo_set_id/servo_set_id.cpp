@@ -1,3 +1,4 @@
+#include <Arduino.h>
 #include <HX_30HM.h>
 #include <HX_30HM_Def.h>
 

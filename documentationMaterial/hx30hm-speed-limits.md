@@ -2,8 +2,8 @@
 
 Covers:
 - `C:\Users\kevin\Arduino\libraries\HX_30M\` (`HX_30HM.cpp`, `HX_30HM_Def.h`)
-- `src/esp32_controller_armSeqTest.py` (arm poses, `arm_clamp_speed`)
-- `src/RoboconRobotSlave_armSeqTest/` (calls `sync_write_pos_ex`)
+- `pc/esp32_controller_armSeqTest.py` (arm poses, `arm_clamp_speed`)
+- `firmware/robot_slave/` (calls `sync_write_pos_ex`)
 
 Researched 25 Nov 2026. Nothing was written to a servo; no code was changed. **Inference** marks anything not stated in a source.
 
@@ -108,7 +108,7 @@ Use one servo off the arm, horn free, on a current-limited bench supply. Keep `l
 - Does the firmware accept reg 46 > 3400, and does "0 = max" apply here? Phase bit 3 is undocumented by Hiwonder.
 - What is the real HX-30HM no-load speed: 3400 (xls) or about 3590 (0.19 s/60° product page)?
 - Over-voltage default 80 (8.0 V) on an 11.1 V servo: is it really live? It is moot only while bit 0 of reg 19 stays 0.
-- Side finding (not speed-related): `write_pos_ex` and `write_reg_pos_ex` put `_pos` into the speed bytes (`HX_30HM.cpp:461, 503`), so the commanded speed equals the target position. The robot uses `sync_write_pos_ex`, which is correct (`RoboconRobotSlave_armSeqTest.ino:799, 825`).
+- Side finding (not speed-related): `write_pos_ex` and `write_reg_pos_ex` put `_pos` into the speed bytes (`HX_30HM.cpp:461, 503`), so the commanded speed equals the target position. The robot uses `sync_write_pos_ex`, which is correct (`robot_slave.cpp:800, 826`).
 
 ## Sources
 
