@@ -34,26 +34,24 @@ The first build downloads the pinned platform (pioarduino `55.03.313`, Arduino-E
 
 A successful build ends with `[SUCCESS]` and a RAM / Flash usage line. Warnings from `lib/HX_30HM/HX_30HM.cpp` about `NULL` are known and harmless.
 
-## 4. Set your COM ports
+## 4. Find your COM port
 
-COM numbers differ on every PC, so they live in a file that isn't committed.
+COM numbers are different on every PC. plug in the board and look in **Device Manager → Ports (COM & LPT)**, or run `pio device list` in the pioarduino terminal. unplug / replug to see which one it is.
 
-1. Copy `platformio_override.example.ini` to `platformio_override.ini` (same folder).
-2. Follow the instructions at the top of that file: plug in **one** board, run `pio device list` (or check Device Manager → Ports), and write the number under that board's env.
-3. Repeat for the other board.
-
-If you skip this, PlatformIO auto-detects the port. That's fine with one board plugged in, but a gamble with two.
+- flashing: pioarduino finds the port by itself. with two boards plugged in, pick the port in the status bar (next to the env) or add `--upload-port COMx` to the command, otherwise it can flash the wrong one.
+- python scripts: put the port in `SERIAL_PORT` at the top of `src/esp32_controller_armSeqTest.py` (the `pc_master` board) and `src/arm_control.py` (the `servo_json_bridge` board).
 
 ## 5. Flash the boards
 
-There are four firmwares, one env each:
+There are five firmwares, one env each:
 
 | env | flash it to | when |
 |---|---|---|
 | `pc_master` | the ESP32 plugged into the PC | always |
 | `robot_slave` | the ESP32 on the robot | always |
 | `servo_set_id` | the robot ESP32 | only to give a new HX-30HM servo its ID, then re-flash `robot_slave` |
-| `servo_json_bridge` | an ESP32 wired to the servos on the bench | servo testing with `py src/arm_control.py` (set `SERIAL_PORT` at the top of that script) |
+| `servo_json_bridge` | an ESP32 wired to the servos on the bench (or the robot board) | servo testing with `py src/arm_control.py` (set `SERIAL_PORT` at the top of that script) |
+| `board_test` | the robot ESP32 | checking solder joints / wiring, then re-flash `robot_slave` |
 
 To flash: pick the env in the status bar, then click **Upload** (→).
 
@@ -85,11 +83,11 @@ py src/esp32_controller_armSeqTest.py        # needs pc_master flashed and plugg
 
 ```
 platformio.ini                  build config: platform pin, board, envs
-platformio_override.ini         your COM ports (you create it, gitignored)
-src/<env>/<env>.cpp             the four firmwares, one folder each
+src/<env>/<env>.cpp             the five firmwares, one folder each
 lib/protocol/protocol.h         binary protocol shared by both firmwares (mirror: src/protocol.py)
 lib/HX_30HM/, lib/navX/         vendored libraries
 src/*.py                        PC-side Python (pioarduino ignores it)
+sim/                            mujoco simulator (see README)
 legacy/                         old Arduino IDE sketches, not built
 documentationMaterial/          protocol spec, servo notes, motor specs
 ```
@@ -102,8 +100,8 @@ documentationMaterial/          protocol spec, servo notes, motor specs
 | `ModuleNotFoundError: No module named 'platformio'` (or `urllib3`, …) | `~/.platformio/penv` was damaged by an interrupted update. Close all VS Code windows and reopen: pioarduino reinstalls it. If that fails, delete `C:\Users\<you>\.platformio\penv` and reopen VS Code. |
 | `MSys/Mingw is not supported` | You ran `pio` from Git Bash. Use the pioarduino terminal in VS Code or plain PowerShell. |
 | `IncompatiblePlatform ... depends on PlatformIO Core >=6.2.0` | Someone pinned an older pioarduino release in `platformio.ini`. Keep `55.03.313` or newer. |
-| Upload: `Failed to connect` / `Wrong boot mode` | Hold the board's **BOOT** button while the upload starts. Check that `platformio_override.ini` points at that board's port. |
-| Upload went to the wrong board | Set `upload_port` for each env in `platformio_override.ini` (step 4). |
+| Upload: `Failed to connect` / `Wrong boot mode` | Hold the board's **BOOT** button while the upload starts. Check you picked that board's port (step 4). |
+| Upload went to the wrong board | Two boards plugged in: pick the port in the status bar or use `--upload-port COMx` (step 4). |
 | `could not open port COMx: Access is denied` | Something else has the port open: a serial monitor, the Python script, or the Arduino IDE. Close it. |
 | Robot boot-loops with `invalid header: 0xffffffff` | A device is holding GPIO12 at boot. See the pin comments at the top of `src/robot_slave/robot_slave.cpp`. |
 

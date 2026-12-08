@@ -99,6 +99,9 @@ public:
     endianness = 0;
   }
 
+  /** How long to wait for a reply (default 20 ms). A short wait keeps a check of a missing servo cheap. */
+  void set_rx_timeout(uint32_t ms) { rx_timeout = ms; }
+
   /** Start the UART. Call once from setup(), before any servo command. */
   void begin() {
     if (started) return;
@@ -397,8 +400,14 @@ private:
   uint8_t tx_pin;
   uint8_t rx_pin;
   bool started = false;
+  // last frame sent: on a bus where TX and RX share one wire the servo UART hears its own request, and ack()
+  // skips a frame identical to it (Robocon2026 change, 2026-12-02)
+  uint8_t last_tx[MAX_FRAME_SIZE + 6];
+  uint8_t last_tx_len = 0;
 
   uint8_t unpack(void);
+  int read_byte_timeout(void);
+  bool rx_is_echo(void);
   void word2bytes(uint16_t word, uint8_t *bytes_l, uint8_t *bytes_h);
   uint16_t bytes2word(uint8_t *bytes_l, uint8_t *bytes_h);
   uint8_t data_check(const uint8_t buf[], uint8_t len);

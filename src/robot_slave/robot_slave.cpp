@@ -54,17 +54,26 @@ bool receiveHeartbeats();
 bool putClosedLoops();
 
 void handleDriveErrors();
+void canKeepAlive();
+void sendTelemetry();
 
 bool processIMU();
 void imuBusRecover();
 void imuDebugPrint();
 
 void armReceive(const proto::ArmTargetHead &h, const uint8_t *servos);
-void armReceiveConfig(const uint8_t *ids, uint8_t count, const proto::ArmConfigTail &tail);
+void armReceiveConfig(const uint8_t *ids, const proto::ArmLimit *lims, uint8_t count, const proto::ArmConfigTail &tail);
 void armApply();
 void armApplyConfig();
 void armTorqueOn();
-void armFreeze();
+void armFreeze(uint8_t mask);
+void gripBegin(uint8_t idx, int16_t goal, int16_t speed, uint8_t acc);
+void gripPoll();
+void gripHoldAt(int16_t pos);
+void gripSetTorque(uint8_t idx, uint16_t torque);
+void armCheckServo(uint8_t idx);
+void armCheckAll();
+void armHealthCheck();
 void armDebugPrint();
 void armDebugPoll();
 int16_t armFromSignMag(uint16_t raw);
@@ -94,6 +103,8 @@ bool lastZeroYawCmd = false;
 bool newDriveCmd = false;
 
 int latchedError[4] = {0, 0, 0, 0};    
+twai_status_info_t canStatus = {};   // latest TWAI status, sent in telemetry (loop() only)
+uint8_t canBusOffCount = 0;          // bus-offs since boot, wraps at 255
 bool clearErrorsCmd = false;           
 bool lastClearErrorsCmd = false;
 
@@ -101,7 +112,7 @@ float COMMAND_PERIOD_MS = 20;          // loop() period
 float lastCommandTime = 0;
 
 esp_now_peer_info_t peerInfo;
-uint8_t masterAddress[] = {0x78, 0x1C, 0x3C, 0xF6, 0x4C, 0x78}; // the mac of the one sending to
+uint8_t masterAddress[] = {0xD4, 0x8A, 0xFC, 0xA0, 0x7B, 0x4C}; // the mac of the one sending to
 // same as on transmitter
 static const char* PMK_KEY_STR = "XABqkVajNdMXUG8t";
 static const char* LMK_KEY_STR = "JUO+D7GGRsJDhi1V";
@@ -119,8 +130,8 @@ int register_address = NAVX_REG_YAW_L;
 #define BRodrv4_NODE_ID 4 // watchdog enabled 16/10/26
 
 // Pins used to connect to CAN bus transceiver. the CRX is to the RX pin, CTX to the TX pin
-#define ESP32_TWAI_TX_PIN 26
-#define ESP32_TWAI_RX_PIN 25
+#define ESP32_TWAI_TX_PIN 25
+#define ESP32_TWAI_RX_PIN 26
 
 #define NAVX_SENSOR_DEVICE_I2C_ADDRESS_7BIT  0x32
 #define NUM_BYTES_TO_READ                    8
@@ -171,7 +182,9 @@ uint8_t armCount = 0;
 
 // set while decoding a packet, applied later in the same loop() pass (everything runs in loop() now)
 bool armHasPending = false;
-bool armStopPending = false;                                 // e-stop: freeze every arm servo where it is
+bool armStopPending = false;                                 // freeze arm servos where they are
+uint8_t armStopMask = 0;                                     // bit i = armIds[i]; 0 = every servo (e-stop)
+bool armPendingGrip = false;                                 // ARM_GRIP: close-until-grip after the move
 long armPendingN = 0;
 bool armPendingUse[ARM_MAX];
 int16_t armPendingPos[ARM_MAX];
@@ -182,12 +195,47 @@ long armLastN = -1;                                          // last n accepted;
 bool armCfgHasPending = false;
 uint8_t armCfgPendingIds[ARM_MAX];
 uint8_t armCfgPendingCount = 0;
-int16_t armCfgPendingLim[2];
+proto::ArmLimit armCfgPendingLim[ARM_MAX];   // 0 / 0 = leave that servo's limits alone
 // last config seen, so the once-a-second resend of the same config is ignored
 uint8_t armCfgSeenIds[ARM_MAX];
 uint8_t armCfgSeenCount = 0;
-int16_t armCfgSeenLim[2] = {0, 0};
+proto::ArmLimit armCfgSeenLim[ARM_MAX];
 bool armCfgSeen = false;
+
+// --- gripper: close until it grips (ARM_GRIP target). Settings come with the arm config (ArmConfigTail). --- //
+// gripBegin() starts it after the move is sent; gripPoll() reads the gripper's position + load (registers 56-61)
+// every GRIP_READ_MS. |load| >= gripLoad for gripLoadMs = gripped: its torque limit (register 48) is set to the
+// average |load| over that time (capped at gripHoldMax) and the goal stays at fully closed, so it keeps squeezing
+// with the force it gripped with: shaken open, it pushes back with the same force; it never backs off.
+// The next move of the gripper puts the torque limit back to GRIP_FULL_TORQUE first.
+// Reaching the target = closed on nothing. A new target that moves the gripper, or a stop that includes it, ends it.
+const unsigned long GRIP_READ_MS = 20;
+const int16_t GRIP_DONE_STEPS = 15;   // this close to the target = fully closed
+int16_t gripLoad = 400;               // fallbacks until the config arrives
+uint16_t gripLoadMs = 100;
+int16_t gripHoldMax = 800;
+const uint16_t GRIP_FULL_TORQUE = 1000;
+const uint8_t REG_TORQUE_LIMIT = 48;   // 48-49, RAM: back to the stored max torque at power-up
+int8_t gripTorqueLowIdx = -1;         // armIds index whose torque limit is lowered (-1 = none)
+uint16_t gripTimeoutMs = 5000;
+bool gripActive = false;
+uint8_t gripIdx = 0;                  // index into armIds
+int16_t gripGoal = 0, gripSpeed = 0;
+uint8_t gripAcc = 0;
+unsigned long gripStart = 0, gripLastRead = 0, gripHighSince = 0;
+bool gripHigh = false;
+long gripHighSum = 0;                 // |load| readings since it went high, for the hold torque
+uint16_t gripHighCount = 0;
+uint8_t gripState = proto::GRIP_IDLE;
+
+// Arm servo presence: loop() reads one arm servo's position every ARM_CHECK_PERIOD_MS (round robin), with a
+// short reply wait so a missing servo costs ARM_CHECK_TIMEOUT_MS, not the usual 20 ms. Sent in Telem.armMissing.
+uint8_t armMissing = 0;                       // bit i = armIds[i] gave no reply to its last check
+const unsigned long ARM_CHECK_PERIOD_MS = 250;
+const uint32_t ARM_CHECK_TIMEOUT_MS = 3;      // a reply at 1 Mbaud takes well under 1 ms
+const uint32_t SERVO_RX_TIMEOUT_MS = 20;      // the library default, restored after each check
+int16_t gripLastLoad = 0;
+int16_t gripStopPos = proto::GRIP_POS_UNKNOWN;   // where the last grip ended (telemetry gripPos)
 
 // --- debug switches (set to false to quieten the serial monitor) --- //
 const bool DEBUG_ARM = true;            // DBG counters each second, every config / target received, per-servo values
@@ -206,6 +254,8 @@ bool dbgCfgArrived = false;              // set per config record, printed + cle
 // navX2 I2C health. Wire.endTransmission(): 0 ok, 2 address NACK, 4 data NACK / other, 5 timeout (stuck bus,
 // often weak pull-ups). After IMU_RECOVER_AFTER failures in a row the bus is cleared and Wire restarted.
 const uint8_t IMU_RECOVER_AFTER = 5;
+const unsigned long IMU_SETUP_WAIT_MS = 2000;  // ODrive watchdog is 1 s, so setup() keeps feeding them while it waits
+bool imuZeroed = false;
 uint8_t imuLastErr = 0;                  // last non-zero code (sent in telemetry; 0 once a read succeeds)
 uint8_t imuFailStreak = 0;
 uint32_t imuErrCount[7] = {0, 0, 0, 0, 0, 0, 0};   // per code (6 = short read), printed once a second when non-zero
@@ -269,6 +319,7 @@ void setup() {
     armCount = sizeof(ARM_FALLBACK_IDS);
     memcpy(armIds, ARM_FALLBACK_IDS, armCount);
     armTorqueOn();   // arm holds where it is; it only moves once the PC sends a shoulder sequence
+    armCheckAll();   // so the first telemetry already says which arm servos answer
 
     
 
@@ -292,17 +343,33 @@ void setup() {
     float lastPrint = 0;
     while (!receiveHeartbeats()) {
         pumpEvents(can_intf); // keep pumping continuously so the rx queue never overflows
+        twai_get_status_info(&canStatus);
+        sendTelemetry();
 
         if (millis() - lastPrint > 500) {
             lastPrint = millis();
             twai_status_info_t s;
             twai_get_status_info(&s);
-            Serial.printf("missed=%lu overrun=%lu tx_err=%lu rx_err=%lu bus_err=%lu\n",
-                        s.rx_missed_count, s.rx_overrun_count, s.tx_error_counter, s.rx_error_counter, s.bus_error_count);
+            Serial.printf("heartbeat TRodrv1 %s TLodrv2 %s BLodrv3 %s BRodrv4 %s | "
+                          "missed=%lu overrun=%lu tx_err=%lu rx_err=%lu bus_err=%lu\n",
+                          odrv_user_data[0].received_heartbeat ? "yes" : "NO",
+                          odrv_user_data[1].received_heartbeat ? "yes" : "NO",
+                          odrv_user_data[2].received_heartbeat ? "yes" : "NO",
+                          odrv_user_data[3].received_heartbeat ? "yes" : "NO",
+                          s.rx_missed_count, s.rx_overrun_count, s.tx_error_counter, s.rx_error_counter, s.bus_error_count);
         }
     }
 
     Serial.println("found ODrives");
+    // Errors from before this boot (WATCHDOG_TIMER_EXPIRED when this board reset or froze): latch them now,
+    // because putClosedLoops below clears them on the ODrives, so the PC still gets to see them.
+    Serial.printf("reset reason %d\n", (int)esp_reset_reason());
+    const uint32_t ODRIVE_INITIALIZING = 0x1;   // set while an ODrive is still starting up: not a fault
+    for (int i = 0; i < 4; i++) {
+        uint32_t before = odrv_user_data[i].last_heartbeat.Axis_Error & ~ODRIVE_INITIALIZING;
+        latchedError[i] |= before;
+        if (before) Serial.printf("ODrive %d had error 0x%08lX at boot\n", i + 1, (unsigned long)before);
+    }
 
     // request bus voltage and current (1sec timeout)
     Serial.println("attempting to read bus voltage and current");
@@ -345,13 +412,29 @@ void setup() {
         for (int i = 0; i < 15; ++i) {
             delay(10);
             pumpEvents(can_intf);
+            twai_get_status_info(&canStatus);
+            sendTelemetry();
         }
     }
 
     Serial.println("ODrives running!");
 
-    while (!processIMU());
-    zeroOffset = rawYaw; // for field oriented drive
+    unsigned long imuWaitStart = millis();
+    while (!imuZeroed && millis() - imuWaitStart < IMU_SETUP_WAIT_MS) {
+        if (processIMU()) {
+            zeroOffset = rawYaw; // for field oriented drive
+            imuZeroed = true;
+        } else {
+            driveTrain_setSpeed(1);
+            pumpEvents(can_intf);
+            imuDebugPrint();
+            sendTelemetry();
+            delay(10);
+        }
+    }
+    if (!imuZeroed) {
+        Serial.println("IMU not answering: robot oriented drive until it does");
+    }
     
 }
 
@@ -388,9 +471,10 @@ void loop() {
     if (!processIMU()) {
         driveTrain_setSpeed(1); // if IMU messes up we gonna just do robot oriented drive
     } else {
-        if (zeroYawCmd && !lastZeroYawCmd) {
+        if (!imuZeroed || (zeroYawCmd && !lastZeroYawCmd)) {
             zeroOffset = rawYaw;
             headingTarget = 0;
+            imuZeroed = true;
             Serial.println("rawYaw zeroed");
         }
         lastZeroYawCmd = zeroYawCmd;
@@ -398,16 +482,7 @@ void loop() {
         driveTrain_setSpeed(0, headingCorrection);
     }
 
-    if (canLost) {
-        // the TWAI controller stays bus-off or stopped until restarted, so try to bring it back
-        twai_status_info_t s;
-        twai_get_status_info(&s);
-        if (s.state == TWAI_STATE_BUS_OFF) {
-            twai_initiate_recovery();
-        } else if (s.state == TWAI_STATE_STOPPED) {
-            twai_start();
-        }
-    }
+    canKeepAlive();
 
     handleDriveErrors();
 
@@ -416,36 +491,57 @@ void loop() {
 
     armApplyConfig();   // a new / changed arm config: IDs, angle limits
     armApply();         // send a new arm target, if one arrived
+    gripPoll();         // close-until-grip in progress: read the gripper load
+    armHealthCheck();   // one arm servo presence check every ARM_CHECK_PERIOD_MS
     if (DEBUG_ARM_POLL) armDebugPoll();
 
-    // one TELEM record at 20 Hz (56 B packet), not one packet per CAN feedback frame
-    if (millis() - lastTelemetry >= 50) {
-        lastTelemetry = millis();
-        proto::Telem t;
-        for (int i = 0; i < 4; i++) {
-            t.vel[i] = odrv_user_data[i].last_feedback.Vel_Estimate;
-            t.err[i] = (uint32_t)latchedError[i];
-            t.state[i] = (uint8_t)odrv_user_data[i].last_heartbeat.Axis_State;
-        }
-        t.hdgTarget = headingTarget;
-        t.yaw = currentYaw;
-        t.corr = headingCorrection;
-        t.armAckN = armLastN < 0 ? 0 : (uint16_t)armLastN;
-        t.rxDropped = rxDropped;
-        t.imuErr = imuLastErr;
-
-        proto::Writer w;
-        w.start(txSeq++);
-        w.add(proto::TELEM, &t, sizeof(t));
-        esp_err_t result = esp_now_send(masterAddress, w.buf, w.len);
-        if (result != ESP_OK && result != ESP_ERR_ESPNOW_NO_MEM) {   // NO_MEM: the next one replaces it anyway
-            Serial.print("Send error: ");
-            Serial.println(esp_err_to_name(result));
-        }
-    }
+    sendTelemetry();
 }
 
 // --- self-defined functions --- //
+
+// One TELEM record at 20 Hz (74 B packet), not one packet per CAN feedback frame. Called from loop() and from
+// setup()'s waits, so the PC sees a robot stuck waiting for the ODrives (odrvSilent, canState) instead of silence.
+void sendTelemetry() {
+    if (millis() - lastTelemetry < 50) return;
+    lastTelemetry = millis();
+    proto::Telem t;
+    for (int i = 0; i < 4; i++) {
+        t.vel[i] = odrv_user_data[i].last_feedback.Vel_Estimate;
+        t.err[i] = (uint32_t)latchedError[i];
+        t.state[i] = (uint8_t)odrv_user_data[i].last_heartbeat.Axis_State;
+    }
+    t.hdgTarget = headingTarget;
+    t.yaw = currentYaw;
+    t.corr = headingCorrection;
+    t.armAckN = armLastN < 0 ? 0 : (uint16_t)armLastN;
+    t.rxDropped = rxDropped;
+    t.imuErr = imuLastErr;
+    t.canState = (uint8_t)canStatus.state;
+    t.canBusOffs = canBusOffCount;
+    t.canTxErr = canStatus.tx_error_counter > 255 ? 255 : (uint8_t)canStatus.tx_error_counter;
+    t.canRxErr = canStatus.rx_error_counter > 255 ? 255 : (uint8_t)canStatus.rx_error_counter;
+    t.canBusErr = canStatus.bus_error_count;
+    t.gripState = gripState;
+    t.gripLoad = gripLastLoad;
+    t.gripPos = gripStopPos;
+    t.uptimeMs = millis();
+    t.resetReason = (uint8_t)esp_reset_reason();
+    t.armMissing = armMissing & (uint8_t)((1u << armCount) - 1);
+    t.odrvSilent = 0;
+    for (int i = 0; i < 4; i++) {
+        if (millis() - odrv_user_data[i].last_heartbeat_ms > 1000) t.odrvSilent |= 1 << i;
+    }
+
+    proto::Writer w;
+    w.start(txSeq++);
+    w.add(proto::TELEM, &t, sizeof(t));
+    esp_err_t result = esp_now_send(masterAddress, w.buf, w.len);
+    if (result != ESP_OK && result != ESP_ERR_ESPNOW_NO_MEM) {   // NO_MEM: the next one replaces it anyway
+        Serial.print("Send error: ");
+        Serial.println(esp_err_to_name(result));
+    }
+}
 
 // Called from loop() for each packet the ESP-NOW callback queued. Records whose length doesn't match their
 // type are counted as parse errors and skipped; unknown types are skipped silently (newer PC, older robot).
@@ -475,16 +571,19 @@ void handlePacket(const uint8_t *pkt, size_t len) {
             break;
         }
         case proto::ARM_CFG: {
-            if (n < 1 || p[0] == 0 || p[0] > ARM_MAX || n != 1 + p[0] + sizeof(proto::ArmConfigTail)) {
+            if (n < 1 || p[0] == 0 || p[0] > ARM_MAX ||
+                n != 1 + p[0] * (1 + sizeof(proto::ArmLimit)) + sizeof(proto::ArmConfigTail)) {
                 dbgParseErr++;
                 dbgCfgResult = "REJECTED: bad length or id count (1..8)";
                 dbgCfgArrived = true;
                 return;
             }
             dbgCfgCount++;
+            proto::ArmLimit lims[ARM_MAX];
+            memcpy(lims, p + 1 + p[0], p[0] * sizeof(proto::ArmLimit));
             proto::ArmConfigTail tail;
-            memcpy(&tail, p + 1 + p[0], sizeof(tail));
-            armReceiveConfig(p + 1, p[0], tail);
+            memcpy(&tail, p + 1 + p[0] * (1 + sizeof(proto::ArmLimit)), sizeof(tail));
+            armReceiveConfig(p + 1, lims, p[0], tail);
             break;
         }
         default:
@@ -632,6 +731,40 @@ bool putClosedLoops() {
         }
     }
     return allClosed;
+}
+
+// Called every loop(): restart the CAN controller the moment it goes bus-off (too many bus errors, e.g.
+// noise at high motor current), instead of waiting for 1 s of missing heartbeats, by which time the ODrive
+// watchdogs (1 s) have already tripped. Prints a line on bus-off, on restart, and once a second while bus
+// errors are still being counted, so the serial monitor shows when the bus is struggling.
+void canKeepAlive() {
+    static unsigned long busOffAt = 0;
+    static uint32_t lastBusErr = 0;
+    static unsigned long lastErrPrint = 0;
+    twai_status_info_t s;
+    if (twai_get_status_info(&s) != ESP_OK) return;
+    canStatus = s;
+
+    if (s.state == TWAI_STATE_BUS_OFF) {
+        busOffAt = millis();
+        canBusOffCount++;
+        Serial.printf("CAN BUS-OFF: tx_err=%lu rx_err=%lu bus_err=%lu, recovering\n",
+                      (unsigned long)s.tx_error_counter, (unsigned long)s.rx_error_counter,
+                      (unsigned long)s.bus_error_count);
+        twai_initiate_recovery();   // state goes RECOVERING, then STOPPED
+    } else if (s.state == TWAI_STATE_STOPPED) {
+        if (twai_start() == ESP_OK) {
+            Serial.printf("CAN restarted (%lu ms after bus-off)\n", busOffAt ? millis() - busOffAt : 0UL);
+        }
+        busOffAt = 0;
+    } else if (s.state == TWAI_STATE_RUNNING && s.bus_error_count != lastBusErr
+               && millis() - lastErrPrint >= 1000) {
+        Serial.printf("CAN errors: bus_err=%lu (+%lu) tx_err=%lu rx_err=%lu\n",
+                      (unsigned long)s.bus_error_count, (unsigned long)(s.bus_error_count - lastBusErr),
+                      (unsigned long)s.tx_error_counter, (unsigned long)s.rx_error_counter);
+        lastBusErr = s.bus_error_count;
+        lastErrPrint = millis();
+    }
 }
 
 // latch every ODrive axis error until the PC sends clearErrors
@@ -789,9 +922,10 @@ void armReceive(const proto::ArmTargetHead &h, const uint8_t *servos) {
     if (n == armLastN) return;            // a resend of the target we already have (the PC resends until acked)
     dbgArmRx++;
 
-    if (h.flags & proto::ARM_STOP) {      // e-stop: drop any target not sent yet, freeze in armApply()
+    if (h.flags & proto::ARM_STOP) {      // drop any target not sent yet, freeze in armApply()
         armHasPending = false;
         armStopPending = true;
+        armStopMask = h.useMask;          // 0 = every servo (e-stop)
         armPendingN = n;
         armLastN = n;
         return;
@@ -805,6 +939,7 @@ void armReceive(const proto::ArmTargetHead &h, const uint8_t *servos) {
         armPendingSpeed[i] = s.speed;
         armPendingAcc[i] = s.acc;
     }
+    armPendingGrip = h.flags & proto::ARM_GRIP;
     armPendingN = n;
     armHasPending = true;
     armLastN = n;
@@ -815,16 +950,28 @@ void armReceive(const proto::ArmTargetHead &h, const uint8_t *servos) {
 void armApply() {
     if (armStopPending) {
         armStopPending = false;
-        armFreeze();
+        if (gripActive && (armStopMask == 0 || (armStopMask & (1 << gripIdx)))) {
+            gripActive = false;
+            gripState = proto::GRIP_IDLE;
+        }
+        armFreeze(armStopMask);
         return;
     }
     if (!armHasPending) return;
+    if (gripActive && armPendingUse[gripIdx]) {   // a new goal for the gripper replaces the grip
+        gripActive = false;
+        gripState = proto::GRIP_IDLE;
+    }
+    if (armPendingUse[gripIdx]) gripStopPos = proto::GRIP_POS_UNKNOWN;   // the gripper moves: last grip's stop is stale
 
     const bool *use = armPendingUse;
     const int16_t *pos = armPendingPos, *speed = armPendingSpeed;
     const uint8_t *acc = armPendingAcc;
     long n = armPendingN;
     armHasPending = false;
+    if (gripTorqueLowIdx >= 0 && gripTorqueLowIdx < armCount && use[gripTorqueLowIdx]) {
+        gripSetTorque(gripTorqueLowIdx, GRIP_FULL_TORQUE);   // the gripper moves again: full torque back
+    }
 
     int16_t rows[ARM_MAX][4];   // {id, acc, speed, pos}; entry i belongs to armIds[i]
     uint8_t count = 0;
@@ -840,6 +987,12 @@ void armApply() {
         servo.sync_write_pos_ex(rows, count);
     }
     Serial.printf("arm n=%ld: sync_write %u servos\n", n, count);
+    if (armPendingGrip) {
+        armPendingGrip = false;
+        for (uint8_t i = 0; i < armCount; i++) {
+            if (use[i]) { gripBegin(i, pos[i], speed[i], acc[i]); break; }
+        }
+    }
     if (DEBUG_ARM) {
         for (uint8_t i = 0; i < count; i++) {
             Serial.printf("  servo %d -> pos %d  speed %d  acc %d\n", rows[i][0], rows[i][3], rows[i][2], rows[i][1]);
@@ -894,13 +1047,14 @@ void armDebugPoll() {
     }
 }
 
-// E-stop: read where each arm servo is right now and make that its goal, so it stops and keeps holding
-// (torque stays on, nothing drops). acc 254 = the hardest deceleration the servo allows.
-// A servo that doesn't answer the read is left on its old goal, and the printout says so.
-void armFreeze() {
+// Stop: read where each arm servo in mask is right now (mask 0 = every servo, the e-stop) and make that its goal,
+// so it stops and keeps holding (torque stays on, nothing drops). acc 254 = the hardest deceleration the servo
+// allows. A servo that doesn't answer the read is left on its old goal, and the printout says so.
+void armFreeze(uint8_t mask) {
     int16_t rows[ARM_MAX][4];
     uint8_t count = 0;
     for (uint8_t i = 0; i < armCount; i++) {
+        if (mask != 0 && !(mask & (1 << i))) continue;
         int16_t pos;
         ServoStatus_t st = servo.read_pos(armIds[i], &pos);
         if (st.error_bits.bit_tx || st.error_bits.bit_rx) {
@@ -914,7 +1068,7 @@ void armFreeze() {
         count++;
     }
     if (count > 0) servo.sync_write_pos_ex(rows, count);
-    Serial.printf("arm E-STOP: froze %u of %u servos\n", count, armCount);
+    Serial.printf(mask ? "arm stop: froze %u servos (mask)\n" : "arm E-STOP: froze %u of %u servos\n", count, armCount);
 }
 
 // Torque on for every arm servo in the active config, in one broadcast packet (register 40 = 0x28).
@@ -931,21 +1085,27 @@ void armTorqueOn() {
 // Called from handlePacket for an ARM_CFG record (length already checked, 1 <= count <= ARM_MAX). Stores the
 // PID gains, and queues the IDs / limits for armApplyConfig() only when they differ from the last config
 // (it is resent every second).
-void armReceiveConfig(const uint8_t *ids, uint8_t count, const proto::ArmConfigTail &tail) {
+void armReceiveConfig(const uint8_t *ids, const proto::ArmLimit *lims, uint8_t count, const proto::ArmConfigTail &tail) {
     KP = tail.kp;
     KI = tail.ki;
     KD = tail.kd;
+    gripLoad = tail.gripLoad;
+    gripLoadMs = tail.gripLoadMs;
+    gripHoldMax = tail.gripHoldMax;
+    gripTimeoutMs = tail.gripTimeoutMs;
 
     dbgCfgArrived = true;
     uint8_t newIds[ARM_MAX];
     memcpy(newIds, ids, count);
-    int16_t newLim[2] = {tail.limMin, tail.limMax};
-    if (newLim[0] >= newLim[1]) {   // min must be below max (0 / 0 freezes the servo)
-        dbgCfgResult = "REJECTED: lim min >= max";
-        return;
+    for (uint8_t i = 0; i < count; i++) {
+        bool leaveAlone = lims[i].min == 0 && lims[i].max == 0;
+        if (!leaveAlone && lims[i].min >= lims[i].max) {   // min must be below max
+            dbgCfgResult = "REJECTED: lim min >= max";
+            return;
+        }
     }
 
-    bool same = armCfgSeen && count == armCfgSeenCount && newLim[0] == armCfgSeenLim[0] && newLim[1] == armCfgSeenLim[1]
+    bool same = armCfgSeen && count == armCfgSeenCount && memcmp(lims, armCfgSeenLim, count * sizeof(proto::ArmLimit)) == 0
                 && memcmp(newIds, armCfgSeenIds, count) == 0;
     if (same) {
         dbgCfgResult = "same as before, ignored (KP/KI/KD updated)";
@@ -955,14 +1115,12 @@ void armReceiveConfig(const uint8_t *ids, uint8_t count, const proto::ArmConfigT
 
     memcpy(armCfgSeenIds, newIds, count);
     armCfgSeenCount = count;
-    armCfgSeenLim[0] = newLim[0];
-    armCfgSeenLim[1] = newLim[1];
+    memcpy(armCfgSeenLim, lims, count * sizeof(proto::ArmLimit));
     armCfgSeen = true;
 
     memcpy(armCfgPendingIds, newIds, count);
     armCfgPendingCount = count;
-    armCfgPendingLim[0] = newLim[0];
-    armCfgPendingLim[1] = newLim[1];
+    memcpy(armCfgPendingLim, lims, count * sizeof(proto::ArmLimit));
     armCfgHasPending = true;
 }
 
@@ -983,26 +1141,33 @@ void armApplyConfig() {
 
     uint8_t ids[ARM_MAX];
     uint8_t count;
-    int16_t lim[2];
+    proto::ArmLimit lims[ARM_MAX];
     memcpy(ids, armCfgPendingIds, armCfgPendingCount);
     count = armCfgPendingCount;
-    lim[0] = armCfgPendingLim[0];
-    lim[1] = armCfgPendingLim[1];
+    memcpy(lims, armCfgPendingLim, count * sizeof(proto::ArmLimit));
     armCfgHasPending = false;
 
     memcpy(armIds, ids, count);
     armCount = count;
-    Serial.printf("arm config: %u servos, limits %d..%d\n", count, lim[0], lim[1]);
+    Serial.printf("arm config: %u servos, limits:", count);
+    for (uint8_t i = 0; i < count; i++) {
+        if (lims[i].min == 0 && lims[i].max == 0) Serial.printf(" %u left alone", ids[i]);
+        else Serial.printf(" %u %d..%d", ids[i], lims[i].min, lims[i].max);
+    }
+    Serial.println();
     armTorqueOn();
+    armCheckAll();   // the armMissing bits follow the new id order
     if (DEBUG_ARM) {
         Serial.print("  ids:");
         for (uint8_t i = 0; i < count; i++) Serial.printf(" %u", ids[i]);
         Serial.printf("   torque-on broadcast sent   KP %.3f KI %.3f KD %.3f\n", KP, KI, KD);
     }
 
-    uint16_t mn = armSignMag(lim[0]), mx = armSignMag(lim[1]);
-    uint8_t want[4] = {(uint8_t)(mn & 0xFF), (uint8_t)(mn >> 8), (uint8_t)(mx & 0xFF), (uint8_t)(mx >> 8)};
     for (uint8_t i = 0; i < count; i++) {
+        if (lims[i].min == 0 && lims[i].max == 0) continue;   // not in SERVO_LIMITS: its stored limits stay
+        int16_t lim[2] = {lims[i].min, lims[i].max};
+        uint16_t mn = armSignMag(lim[0]), mx = armSignMag(lim[1]);
+        uint8_t want[4] = {(uint8_t)(mn & 0xFF), (uint8_t)(mn >> 8), (uint8_t)(mx & 0xFF), (uint8_t)(mx >> 8)};
         uint8_t have[4] = {0, 0, 0, 0};
         ServoStatus_t s = servo.general_read(ids[i], REG_ANGLE_LIMITS, have, 4);
         if (s.error_bits.bit_rx || s.error_bits.bit_tx) {
@@ -1022,4 +1187,131 @@ void armApplyConfig() {
                       armFromSignMag(have[0] | (have[1] << 8)), armFromSignMag(have[2] | (have[3] << 8)),
                       lim[0], lim[1]);
     }
+}
+
+// --- gripper: close until it grips --- //
+
+// Called from armApply() right after the move towards goal (fully closed) was sent.
+void gripBegin(uint8_t idx, int16_t goal, int16_t speed, uint8_t acc) {
+    int16_t pos;
+    ServoStatus_t st = servo.read_pos(armIds[idx], &pos);
+    if (st.error_bits.bit_tx || st.error_bits.bit_rx) {
+        gripState = proto::GRIP_NO_REPLY;
+        Serial.printf("grip servo %u: no reply, closing without load check\n", armIds[idx]);
+        return;
+    }
+    gripIdx = idx;
+    gripGoal = goal;
+    gripSpeed = speed;
+    gripAcc = acc;
+    gripStart = gripLastRead = millis();
+    gripHigh = false;
+    gripLastLoad = 0;
+    gripActive = true;
+    gripState = proto::GRIP_CLOSING;
+    Serial.printf("grip servo %u: closing %d -> %d (load %d for %u ms)\n", armIds[idx], pos, goal, gripLoad, gripLoadMs);
+}
+
+// Called every loop(): one read every GRIP_READ_MS while a grip is running (~1 ms if the servo answers).
+void gripPoll() {
+    if (!gripActive || millis() - gripLastRead < GRIP_READ_MS) return;
+    gripLastRead = millis();
+    uint8_t r[6];   // 56-57 position, 58-59 speed, 60-61 load
+    ServoStatus_t s = servo.general_read(armIds[gripIdx], 56, r, sizeof(r));
+    unsigned long now = millis();
+    if (s.error_bits.bit_rx || s.error_bits.bit_tx) {
+        if (now - gripStart >= gripTimeoutMs) {
+            gripActive = false;
+            gripState = proto::GRIP_NO_REPLY;
+            Serial.printf("grip servo %u: no reply, gave up\n", armIds[gripIdx]);
+        }
+        return;
+    }
+    int16_t pos = armFromSignMag(r[0] | (r[1] << 8));
+    uint16_t raw = r[4] | (r[5] << 8);
+    int16_t load = (raw & 0x400) ? -(int16_t)(raw & 0x3FF) : (int16_t)(raw & 0x3FF);   // sign in bit 10
+    gripLastLoad = load;
+
+    if (abs(load) >= gripLoad) {
+        if (!gripHigh) {
+            gripHigh = true;
+            gripHighSince = now;
+            gripHighSum = 0;
+            gripHighCount = 0;
+        }
+        gripHighSum += abs(load);
+        gripHighCount++;
+        if (now - gripHighSince >= gripLoadMs) {
+            long hold = constrain(gripHighSum / gripHighCount, 0L, (long)constrain(gripHoldMax, 0, 1000));
+            gripSetTorque(gripIdx, (uint16_t)hold);   // goal stays at fully closed
+            gripActive = false;
+            gripState = proto::GRIP_GRIPPED;
+            gripStopPos = pos;
+            Serial.printf("grip servo %u: gripped at %d (load %d), squeezing with torque %ld\n", armIds[gripIdx], pos,
+                          load, hold);
+            return;
+        }
+    } else {
+        gripHigh = false;
+    }
+    if (abs(pos - gripGoal) <= GRIP_DONE_STEPS) {
+        gripActive = false;
+        gripState = proto::GRIP_EMPTY;
+        gripStopPos = pos;
+        Serial.printf("grip servo %u: fully closed, nothing gripped\n", armIds[gripIdx]);
+        return;
+    }
+    if (now - gripStart >= gripTimeoutMs) {
+        gripHoldAt(pos);
+        gripState = proto::GRIP_TIMEOUT;
+        gripStopPos = pos;
+        Serial.printf("grip servo %u: no grip after %u ms, holding %d\n", armIds[gripIdx], gripTimeoutMs, pos);
+    }
+}
+
+// Torque limit (register 48-49) of armIds[idx]. Remembers a lowered one so the next gripper move restores it.
+void gripSetTorque(uint8_t idx, uint16_t torque) {
+    uint8_t b[2] = {(uint8_t)(torque & 0xFF), (uint8_t)(torque >> 8)};
+    servo.general_write(armIds[idx], REG_TORQUE_LIMIT, b, 2);
+    gripTorqueLowIdx = torque < GRIP_FULL_TORQUE ? (int8_t)idx : -1;
+}
+
+void gripHoldAt(int16_t pos) {
+    int16_t row[1][4] = {{(int16_t)armIds[gripIdx], (int16_t)gripAcc, gripSpeed, pos}};
+    servo.sync_write_pos_ex(row, 1);
+    gripActive = false;
+}
+
+// Read armIds[idx]'s position as a presence check; prints when it stops or starts answering.
+void armCheckServo(uint8_t idx) {
+    int16_t pos;
+    servo.set_rx_timeout(ARM_CHECK_TIMEOUT_MS);
+    ServoStatus_t st = servo.read_pos(armIds[idx], &pos);
+    servo.set_rx_timeout(SERVO_RX_TIMEOUT_MS);
+    bool missing = st.error_bits.bit_tx || st.error_bits.bit_rx;
+    uint8_t bit = 1 << idx;
+    if (missing != ((armMissing & bit) != 0)) {
+        Serial.printf(missing ? "arm servo %u NOT ANSWERING (BusLinker wiring / power / servo ID)\n"
+                              : "arm servo %u answering\n", armIds[idx]);
+    }
+    armMissing = missing ? (armMissing | bit) : (armMissing & ~bit);
+}
+
+void armCheckAll() {
+    armMissing = 0;
+    for (uint8_t i = 0; i < armCount; i++) armCheckServo(i);
+    Serial.print("arm servos:");
+    for (uint8_t i = 0; i < armCount; i++) Serial.printf(" %u %s", armIds[i], (armMissing >> i) & 1 ? "MISSING" : "ok");
+    Serial.println();
+}
+
+// Called every loop(): checks the next arm servo every ARM_CHECK_PERIOD_MS. Skipped while a grip is closing,
+// so gripPoll() keeps its read rate.
+void armHealthCheck() {
+    static unsigned long lastCheck = 0;
+    static uint8_t next = 0;
+    if (armCount == 0 || gripActive || millis() - lastCheck < ARM_CHECK_PERIOD_MS) return;
+    lastCheck = millis();
+    if (next >= armCount) next = 0;
+    armCheckServo(next++);
 }

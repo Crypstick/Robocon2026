@@ -4,8 +4,8 @@
 
 
 // --- config stuff ----
-#define RXD1 16
-#define TXD1 17
+#define RXD1 14   // robot board BusLinker pins, same as robot_slave
+#define TXD1 27
 #define BAUD 1000000
 
 const uint8_t CURRENT_ID = 0;   // ID the servo has now (0xFE = broadcast, one servo on bus only)

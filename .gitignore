@@ -7,3 +7,9 @@ platformio_override.ini
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# simulator match results
+sim/results.csv
+
+# rerun recordings (written by the controller script every run)
+*.rrd

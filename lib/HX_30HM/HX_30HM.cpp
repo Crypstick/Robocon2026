@@ -1,4 +1,5 @@
 #include "HX_30HM.h"
+#include <string.h>
 
 #define MASK_SERVO(x, bit)	(((x) & ((1U) << (bit))) != 0 ? -((x) & ~((1U) << (bit))) : (x))
 #define MASK_HOST(x, bit) 	((x) < 0 ? (-x) | (1U) << (bit): (x))
@@ -70,13 +71,13 @@ uint8_t SerialServo::unpack()
 			
 			case PACKET_PARAMETERS:
 				for(uint8_t i = 0; i < rx_packet.elements.length - 2; i++) {
-					rx_packet.elements.args[i] = uart->read();
+					rx_packet.elements.args[i] = read_byte_timeout();
 				}
 				rx_status = PACKET_CHECKSUM;
 				break;
 			
 			case PACKET_CHECKSUM:
-				rx_packet.elements.args[rx_packet.elements.length - 2] = uart->read();
+				rx_packet.elements.args[rx_packet.elements.length - 2] = read_byte_timeout();
 				check_value = data_check((const uint8_t*)&rx_packet, rx_packet.elements.length + 3);
 				rx_status = rx_packet.elements.args[rx_packet.elements.length - 2] == check_value ? PACKET_FINISH : PACKET_HEADER_1;
 				break;
@@ -91,6 +92,28 @@ uint8_t SerialServo::unpack()
 	}
 
 	return error = rx_status == PACKET_FINISH ? 0 : 1;
+}
+
+// One byte, waiting up to rx_timeout for it (unpack used to read bytes that had not arrived yet as 0xFF).
+int SerialServo::read_byte_timeout()
+{
+	uint32_t start = millis();
+	while(!uart->available()) {
+		if(millis() - start > rx_timeout) {
+			return -1;
+		}
+	}
+	return uart->read();
+}
+
+// True if the frame just unpacked is byte for byte the request we sent (our own echo on a shared wire).
+bool SerialServo::rx_is_echo()
+{
+	uint8_t len = rx_packet.elements.length + 4;   // header1 + header2 + id + length + (length bytes)
+	if(len != last_tx_len) {
+		return false;
+	}
+	return memcmp((const uint8_t*)&rx_packet, last_tx, len) == 0;
 }
 
 uint8_t SerialServo::data_check(const uint8_t buf[], uint8_t len)
@@ -128,6 +151,11 @@ uint8_t SerialServo::tx_frame_write(uint8_t id, uint8_t cmd, const uint8_t *data
 	}
 	Serial.println();
 #endif
+	while(uart->available()) {   // stale bytes (echoes of no-reply broadcasts, late replies) would pass as the reply
+		uart->read();
+	}
+	memcpy(last_tx, packet, frame_len);
+	last_tx_len = frame_len;
 	return uart->write(packet, frame_len);
 }
 
@@ -140,21 +168,29 @@ ServoStatus_t SerialServo::ack()
 	status.id = 0xFF;
 	status.error_byte = 0;
 	if(!rx_skip) {
-		tickstart = millis();
-		while(1) {
-			size = uart->available();
-			if(size >= rx_frame_length) {
+		uint8_t failed;
+		for(uint8_t frame = 0; frame < 2; frame++) {   // at most one echo, then the real reply
+			tickstart = millis();
+			while(1) {
+				size = uart->available();
+				if(size >= rx_frame_length) {
+					break;
+				}
+
+				if(millis() - tickstart > rx_timeout) {
+					tickstart = millis();
+					status.error_bits.bit_rx = 1;
+					return status;
+				}
+			}
+			failed = unpack();
+			if(failed || !rx_is_echo()) {
 				break;
 			}
-
-			if(millis() - tickstart > rx_timeout) {
-				tickstart = millis();
-				status.error_bits.bit_rx = 1;
-				return status;
-			}
+			failed = 1;   // only our own echo so far
 		}
 
-		if(unpack()) {
+		if(failed) {
 			status.error_bits.bit_rx = 1;
       
 		}

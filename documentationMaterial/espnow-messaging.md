@@ -16,7 +16,7 @@ Researched 25 Nov 2026 against arduino-esp32 core 3.3.12 (ESP-IDF 5.5.5) and Ard
 |---|---|---|
 | PC→robot command, 4 arm servos | 213 B | 15 B CMD (+25 B ARM_TGT only until acked) |
 | PC→robot command, 8 arm servos | **304 B: over the 250 B ESP-NOW limit** | worst case 93 B (CMD + ARM_TGT + ARM_CFG) |
-| Robot→PC telemetry | 164 B | 56 B packet (60 B framed) |
+| Robot→PC telemetry | 164 B | 76 B packet (80 B framed) |
 | PC→master serial use at 50 Hz, 115200 baud | ~94 % | ~19 % |
 | Parsing | ArduinoJson inside the ESP-NOW callback (Wi-Fi task) | `memcpy` + FreeRTOS queue in the callback, decode in `loop()` |
 

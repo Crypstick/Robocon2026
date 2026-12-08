@@ -43,7 +43,13 @@ struct __attribute__((packed)) Cmd {
 };
 
 // ARM_TGT = ArmTargetHead + count x ArmServo
-enum ArmFlags : uint8_t { ARM_STOP = 1 << 0 };   // e-stop: freeze every arm servo where it is (servo list ignored)
+// ARM_STOP: freeze arm servos where they are (servo list ignored). useMask 0 = every servo (e-stop), otherwise only
+//   the servos whose bit is set (a trigger jog released).
+// ARM_GRIP: move as normal, then close-until-grip on the first servo in useMask (its pos = fully closed): the robot
+//   reads that servo's load, and once it grips it sets that servo's torque limit to the load it gripped with
+//   (capped at gripHoldMax) and keeps the goal at fully closed, so it keeps squeezing with that same force
+//   (grip settings in ArmConfigTail).
+enum ArmFlags : uint8_t { ARM_STOP = 1 << 0, ARM_GRIP = 1 << 1 };
 struct __attribute__((packed)) ArmTargetHead {
     uint16_t n;          // target counter: a new n is a new target, repeats are ignored
     uint8_t flags;       // ArmFlags
@@ -52,11 +58,21 @@ struct __attribute__((packed)) ArmTargetHead {
 };
 struct __attribute__((packed)) ArmServo { int16_t pos; int16_t speed; uint8_t acc; };
 
-// ARM_CFG = uint8 count + count x uint8 id + ArmConfigTail
+// ARM_CFG = uint8 count + count x uint8 id + count x ArmLimit (same order) + ArmConfigTail
+// Angle limits per servo (sign in bit 15 on the wire to the servo; plain int16 here). 0 / 0 = leave that servo's
+// stored limits alone (a real 0 / 0 would freeze the servo, so it never means "write").
+struct __attribute__((packed)) ArmLimit { int16_t min, max; };
 struct __attribute__((packed)) ArmConfigTail {
-    int16_t limMin, limMax;   // servo angle limits (sign in bit 15 on the wire to the servo; plain int16 here)
     float kp, ki, kd;         // heading PID
+    int16_t gripLoad;         // |load| (registers 60-61) that counts as gripping
+    uint16_t gripLoadMs;      // how long the load must stay that high
+    int16_t gripHoldMax;      // cap on the hold torque limit (register 48, 0..1000); the hold uses the grip load
+    uint16_t gripTimeoutMs;   // give up and hold where it is after this long
 };
+
+// Telem.gripState
+enum GripState : uint8_t { GRIP_IDLE = 0, GRIP_CLOSING = 1, GRIP_GRIPPED = 2, GRIP_EMPTY = 3, GRIP_TIMEOUT = 4,
+                           GRIP_NO_REPLY = 5 };
 
 // TELEM
 struct __attribute__((packed)) Telem {
@@ -67,14 +83,29 @@ struct __attribute__((packed)) Telem {
     uint16_t armAckN;         // last arm target n accepted (0 = none yet)
     uint8_t rxDropped;        // packets the robot dropped (queue full / bad), wraps at 255
     uint8_t imuErr;           // last Wire.endTransmission() code: 0 ok, 4 NACK, 5 timeout/stuck bus
+    uint8_t canState;         // TWAI state: 0 stopped, 1 running, 2 bus-off, 3 recovering
+    uint8_t canBusOffs;       // bus-offs since boot, wraps at 255
+    uint8_t canTxErr;         // TWAI transmit error counter (bus-off at 256)
+    uint8_t canRxErr;         // TWAI receive error counter
+    uint32_t canBusErr;       // bus errors since boot
+    uint8_t gripState;        // GripState of the last grip
+    int16_t gripLoad;         // gripper load at the last read while closing (0 when no grip has run)
+    uint32_t uptimeMs;        // millis() on the robot: going down = the robot rebooted
+    uint8_t resetReason;      // esp_reset_reason() of the last boot (9 = brownout, 4 = panic, 5-7 = watchdog)
+    uint8_t armMissing;       // bit i = arm servo i (ARM_CFG id order) gave no reply to its last check
+    uint8_t odrvSilent;       // bit i = no heartbeat from odrv i+1 for over 1 s (its state / vel are stale)
+    int16_t gripPos;          // where the gripper stopped on its last grip (GRIP_POS_UNKNOWN once it moves again)
 };
+
+constexpr int16_t GRIP_POS_UNKNOWN = -32768;
 
 static_assert(sizeof(Header) == 2, "Header size");
 static_assert(sizeof(Cmd) == 15, "Cmd size");
 static_assert(sizeof(ArmTargetHead) == 5, "ArmTargetHead size");
 static_assert(sizeof(ArmServo) == 5, "ArmServo size");
-static_assert(sizeof(ArmConfigTail) == 16, "ArmConfigTail size");
-static_assert(sizeof(Telem) == 52, "Telem size");
+static_assert(sizeof(ArmLimit) == 4, "ArmLimit size");
+static_assert(sizeof(ArmConfigTail) == 20, "ArmConfigTail size");
+static_assert(sizeof(Telem) == 72, "Telem size");
 
 // ---- building a packet ----
 struct Writer {

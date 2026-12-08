@@ -3,8 +3,10 @@
 #include <HX_30HM.h>
 #include <HX_30HM_Def.h>
 
-#define RXD1 12
-#define TXD1 14
+// Servo bus pins. Not GPIO12 for RX: it is a strapping pin (MTDI) and the BusLinker TX idling high at reset
+// selects 1.8 V flash -> boot loop. 14/27 are the robot board pins (same as robot_slave), so the bench tool runs on it.
+#define RXD1 14
+#define TXD1 27
 
 const int MAX_SERVOS = 16;
 const size_t INPUT_LINE_MAX = 512;
@@ -402,6 +404,61 @@ void handleSetLimits(JsonDocument &doc) {
   handleRegs(r);
 }
 
+// --- velocity mode (register 33: 0 = position, 1 = constant speed with the speed at 46, sign in bit 15) --- //
+// {"cmd":"set_mode","ids":[...],"mode":0|1}  ->  the same reply as regs addr 33 len 1, read back after writing.
+// The mode is a stored (NVS) setting and locked writes to those don't take effect, so this is a saved write:
+// unlock, write, lock. It stays after power-off until set back to 0.
+const uint8_t REG_MODE_SELECT = 33;
+
+void handleSetMode(JsonDocument &doc) {
+  JsonArray ids = doc["ids"];
+  int mode = doc["mode"] | -1;
+  if (ids.isNull() || ids.size() > MAX_SERVOS || mode < 0 || mode > 1) {
+    sendErr("set_mode needs ids (max 16) and mode 0 or 1");
+    return;
+  }
+  // torque off while the mode changes (the servo may refuse a mode change while it is driving), then back on:
+  // the PC sets speed 0 before entering velocity mode and the goal to the current position before leaving it
+  for (size_t i = 0; i < ids.size(); i++) {
+    uint8_t id = ids[i].as<uint8_t>();
+    writeReg(id, REG_TORQUE_ENABLE, 0);
+    writeReg(id, 0x37, 0);
+    writeReg(id, REG_MODE_SELECT, (uint8_t)mode);
+    writeReg(id, 0x37, 1);
+    writeReg(id, REG_TORQUE_ENABLE, 1);
+  }
+  JsonDocument r;
+  r["addr"] = REG_MODE_SELECT;
+  r["len"] = 1;
+  JsonArray rIds = r["ids"].to<JsonArray>();
+  for (size_t i = 0; i < ids.size(); i++) rIds.add(ids[i].as<uint8_t>());
+  handleRegs(r);
+}
+
+// {"cmd":"spin","ids":[...],"speed":[...],"acc":[...]}  ->  acc at 41 and speed at 46 for each servo (velocity
+// mode only; in position mode 46 is just the move speed). speed -3400..3400, 0 = stop. Torque is switched on first.
+void handleSpin(JsonDocument &doc) {
+  JsonArray ids = doc["ids"];
+  if (ids.isNull() || ids.size() > MAX_SERVOS) {
+    sendErr("spin needs an ids array (max 16)");
+    return;
+  }
+  for (size_t i = 0; i < ids.size(); i++) {
+    uint8_t id = ids[i].as<uint8_t>();
+    uint8_t acc = (uint8_t)constrain(valueAt(doc["acc"].as<JsonVariantConst>(), i, 3), 0, 254);
+    int16_t speed = constrain(valueAt(doc["speed"].as<JsonVariantConst>(), i, 0), -3400, 3400);
+    uint16_t s = signMag(speed, 15);
+    uint8_t sb[2] = {(uint8_t)(s & 0xFF), (uint8_t)(s >> 8)};
+    servo.enable_torque(id);
+    servo.general_write(id, REG_ACC, &acc, 1);
+    servo.general_write(id, REG_GOAL_SPEED_L, sb, 2);
+  }
+  JsonDocument out;
+  out["type"] = "ack";
+  out["cmd"] = "spin";
+  sendJson(out);
+}
+
 // {"cmd":"move_simple","ids":[...],"pos":[...]}  -> the library's write_pos (2 bytes at register 42 only),
 // for comparing with move (posEx, 7 bytes at 41). Speed/acc stay whatever the servo last had.
 void handleMoveSimple(JsonDocument &doc) {
@@ -428,6 +485,8 @@ void handleMoveSimple(JsonDocument &doc) {
 // Pings IDs 0-253 and reports every one that really answers:
 // {"type":"connected","ids":[6,7,10,11]}
 // Only error_byte 0 with a matching id counts: the library's ping() also "passes" on an echo of its own packet.
+void scanOtherBauds();
+
 void scanServos() {
   uint8_t found[254];
   size_t n = 0;
@@ -441,6 +500,31 @@ void scanServos() {
   JsonArray ids = out["ids"].to<JsonArray>();
   for (size_t i = 0; i < n; i++) ids.add(found[i]);
   sendJson(out);
+  if (n == 0) scanOtherBauds();
+}
+
+// Nothing answered at 1 Mbaud: try the other baud rates of the Feetech STS table (register 6 = 0..7), in case
+// a servo was set to one of them (e.g. by Hiwonder's app). Reports {"type":"baud_scan","baud":..,"ids":[..]} for
+// each rate, then goes back to 1 Mbaud. Read-only: it only pings, so a servo found here needs its baud set back
+// with the app (or this bridge running at that rate).
+const uint32_t OTHER_BAUDS[] = {500000, 250000, 128000, 115200, 76800, 57600, 38400};
+
+void scanOtherBauds() {
+  for (uint32_t baud : OTHER_BAUDS) {
+    Serial1.updateBaudRate(baud);
+    delay(20);
+    while (Serial1.available()) Serial1.read();
+    JsonDocument out;
+    out["type"] = "baud_scan";
+    out["baud"] = baud;
+    JsonArray ids = out["ids"].to<JsonArray>();
+    for (uint16_t id = 0; id <= 253; id++) {
+      ServoStatus_t s = servo.ping((uint8_t)id);
+      if (s.error_byte == 0 && s.id == id) ids.add((uint8_t)id);
+    }
+    sendJson(out);
+  }
+  Serial1.updateBaudRate(1000000);
 }
 
 // {"cmd":"torque","ids":[...],"on":0}  -> release the servos so they can be moved by hand
@@ -477,6 +561,25 @@ void handleTorque(JsonDocument &doc) {
   sendJson(out);
 }
 
+// {"cmd":"torque_limit","ids":[...],"limit":[...]}  -> register 48-49 (0..1000, one number or one per servo).
+// RAM: it goes back to the stored max torque at power-up. Replies {"type":"ack","cmd":"torque_limit"}.
+void handleTorqueLimit(JsonDocument &doc) {
+  JsonArray ids = doc["ids"];
+  if (ids.isNull() || ids.size() > MAX_SERVOS) {
+    sendErr("torque_limit needs an ids array (max 16)");
+    return;
+  }
+  for (size_t i = 0; i < ids.size(); i++) {
+    uint16_t t = (uint16_t)constrain(valueAt(doc["limit"].as<JsonVariantConst>(), i, 1000), 0, 1000);
+    uint8_t b[2] = {(uint8_t)(t & 0xFF), (uint8_t)(t >> 8)};
+    servo.general_write(ids[i].as<uint8_t>(), 48, b, 2);
+  }
+  JsonDocument out;
+  out["type"] = "ack";
+  out["cmd"] = "torque_limit";
+  sendJson(out);
+}
+
 void handleLine(const char *text) {
   JsonDocument doc;
   DeserializationError e = deserializeJson(doc, text);
@@ -495,6 +598,9 @@ void handleLine(const char *text) {
   else if (strcmp(cmd, "cali") == 0) handleCali(doc);
   else if (strcmp(cmd, "set_limits") == 0) handleSetLimits(doc);
   else if (strcmp(cmd, "move_simple") == 0) handleMoveSimple(doc);
+  else if (strcmp(cmd, "set_mode") == 0) handleSetMode(doc);
+  else if (strcmp(cmd, "spin") == 0) handleSpin(doc);
+  else if (strcmp(cmd, "torque_limit") == 0) handleTorqueLimit(doc);
   else sendErr("unknown cmd");
 }
 
