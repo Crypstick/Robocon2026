@@ -80,7 +80,7 @@ int register_address = NAVX_REG_YAW_L;
 
 #define TRodrv1_NODE_ID 1  // ODrive node_id for TRodrv1
 #define TLodrv2_NODE_ID 2
-#define BLodrv3_NODE_ID 3
+#define BLodrv3_NODE_ID 3 
 #define BRodrv4_NODE_ID 4 // watchdog enabled 16/10/26
 
 // Pins used to connect to CAN bus transceiver. the CRX is to the RX pin, CTX to the TX pin
