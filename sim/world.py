@@ -218,6 +218,25 @@ def _field_layout():
     return "".join(out)
 
 
+CATEGORY_LABEL = {"combustible": "COMBUSTIBLE", "plastic": "PLASTIC", "battery": "LI-ION BATTERY",
+                  "recyclable": "RECYCLABLE"}
+
+
+def field_labels():
+    """(x, y, z, text) for the text the viewer draws on the field: each sorting area's category, the start areas
+    and the scatter area."""
+    out = []
+    for cat in C.CATEGORIES:
+        x, y = _xy(C.SIDE_OF_CATEGORY[cat], HALF - C.EDGE - C.AREA_DEPTH / 2, 0)
+        out.append((x, y, 0.05, CATEGORY_LABEL[cat]))
+    c = HALF - C.EDGE - C.START_AREA / 2
+    for n, team in enumerate(C.TEAMS, 1):
+        sx, sy = _corner_signs(team)
+        out.append((sx * c, sy * c, 0.05, f"start {n} {team}" + (" (you)" if team == C.MY_TEAM else "")))
+    out.append((0.0, 0.0, 0.05, "scatter area"))
+    return out
+
+
 def _robot(x, y, yaw):
     L, W = C.CHASSIS
     z0, z1 = C.CHASSIS_Z

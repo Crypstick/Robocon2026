@@ -14,11 +14,13 @@ from pathlib import Path
 
 import mujoco
 import mujoco.viewer
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as C          # noqa: E402
 from sim import Simulation  # noqa: E402
 from slave import proto     # noqa: E402
+import world                # noqa: E402
 
 KEY_F9, KEY_F10, KEY_F11 = 298, 299, 300
 
@@ -119,6 +121,18 @@ def hud(sim, link, paused):
     return texts
 
 
+def add_field_labels(scn):
+    """Text on the field (categories, start areas). user_scn keeps them across frames."""
+    for x, y, z, text in world.field_labels():
+        if scn.ngeom >= scn.maxgeom:
+            return
+        g = scn.geoms[scn.ngeom]
+        mujoco.mjv_initGeom(g, mujoco.mjtGeom.mjGEOM_SPHERE, np.array([0.005, 0, 0]), np.array([x, y, z]),
+                            np.eye(3).flatten(), np.array([1, 1, 1, 0], dtype=np.float32))
+        g.label = text
+        scn.ngeom += 1
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--seed", type=int, default=None, help="fixed item layout (default: new each match)")
@@ -142,6 +156,8 @@ def main():
                                       show_left_ui=False, show_right_ui=False) as viewer:
         viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FIXED
         viewer.cam.fixedcamid = mujoco.mj_name2id(sim.m, mujoco.mjtObj.mjOBJ_CAMERA, "operator")
+        with viewer.lock():
+            add_field_labels(viewer.user_scn)
         last = time.perf_counter()
         while viewer.is_running():
             now = time.perf_counter()
