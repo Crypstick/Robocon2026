@@ -55,17 +55,18 @@ def pose(pos, speed=None, acc=None):
 #WRIST ROTATE NEED HARDWARE FIX. 
 
 # --- Poses ---  ARM_IDS = [GRIPPER_ID,ELBOW_ID,SHOULDER_ID, WRIST_ROTATE_ID, WRIST_DOWN_ID, UNCAPPER_ID] #
-HOME    = pose([1012,  1412,   1178,    3300, 575, None],    speed=[400, 1040, 1000, 4000, 2000, 500])
+HOME    = pose([1050,  3350,   50,    892, 1543, None],    speed=[400, 1040, 1000, 4000, 2000, 500])
 #LIFT    = pose([None, 1771, 433, None], speed=[0,1040,1000,0]) #1.04:1.00 ratio
-LIFT    = pose([None, 2400, None, None, 830, None], speed=[0,6000,1500,0, 300, 0]) #2.0:1.00 ratioR
+LIFT    = pose([None, 2400, None, None, 1587 , None], speed=[0,6000,1500,0, 300, 0]) #2.0:1.00 ratioR
 ROTATE_TO_BASKET = pose([None, None, 8000, None, None, None], speed=[0,500,4095,0, 300, 0]) #2.0:1.00 ratioR
-TO_UNCAPPER = pose([None, 2430, 3900, 3300, 1050, None], speed=[1905,500,3915,0, 0, 0]) #127:493:261 rtio
+TO_UNCAPPER = pose([None, 2400, 2760, 873, 1803, None], speed=[1905,500,3915,0, 0, 0]) #127:493:261 rtio
+TO_UNCAPPER_2 = pose([None, 2440, 2760, 896, 1465, None], speed=[1905,500,3915,0, 0, 0]) #127:493:261 rtio
 TO_BASKET = pose([None, 1900, 360, None, 2780, None], speed=[1905,6945,4095,0, 0, 0]) #127:493:261 rtio
 
 TO_BOX = pose([None, 1600, 360, None, 2200, None], speed=[1905,6945,4095,0, 0, 0]) #127:493:261 rtio
 
-REVERSE_SHOULDER = pose([None, None, 1178, None, 404, None], speed=[0,1500,8000,0, 1000, 0]) #2.0:1.00 ratio
-REVERSE_LIFT = pose([None, 1412, 100, None, 404, None], speed=[0,1500,8000,0, 1000, 0]) 
+REVERSE_SHOULDER = pose([None, None, 50, None, 404, None], speed=[0,1500,8000,0, 1000, 0]) #2.0:1.00 ratio
+REVERSE_LIFT = pose([None, 2400, 50, None, 404, None], speed=[0,1500,8000,0, 1000, 0]) 
 
 RELEASE = pose([1000, None, None, None, None, None], speed=[4095, 0,0,0,0,0])
 
@@ -88,7 +89,7 @@ def if_slim(slim, otherwise):
 # --- Sequences: lists of poses, waits and GRIP_UNTIL_HELD --- #
 #PICK_UP = [LIFT,0.5, if_slim(slim=[], otherwise=TO_UNCAPPER)]   # slim block: just lift it
 
-PICK_UP = [LIFT, TO_UNCAPPER]
+PICK_UP = [LIFT, 1.0, TO_UNCAPPER]
 
 PUT_DOWN = [REVERSE_SHOULDER, 1.0, REVERSE_LIFT, HOME]
 PICK_BASKET = [LIFT, ROTATE_TO_BASKET]
@@ -101,7 +102,7 @@ GRIP = [-230, 1200]
 # --- Gripper: gc closes until |load| >= GRIP_LOAD for GRIP_LOAD_TIME, then squeezes with that load (capped at
 # GRIP_HOLD_MAX) until the gripper next moves. Each reading is printed: close it on nothing and on an object
 # once, and pick GRIP_LOAD between the two. --- #
-GRIP_OPEN = 1000        # set these two to the gripper's real ends
+GRIP_OPEN = 1050        # set these two to the gripper's real ends
 GRIP_CLOSED = 2850      # fully closed with nothing in it
 GRIP_SPEED = 3000
 GRIP_LOAD = 600         # |load| that counts as gripping

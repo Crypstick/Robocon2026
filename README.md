@@ -108,7 +108,7 @@ open an old run with `rerun data.rrd` (or `data_prev.rrd`) with the venv active.
 debug prints: set `PRINT_COMMANDS` / `PRINT_TELEMETRY = True` at the top of the script. printing every tick slows the loop, so leave them off normally.
 
 ### b. simulator
-practice driving on the full tsuyama field with your real controller script. the sim stands in for `pc_master` + `robot_slave`: same packets over TCP instead of COM9, so your poses, macros, grip logic, e-stop and rerun plots all run like on the robot.
+practice driving on the full tsuyama field (built from the official field drawing, `31th_field_high_english.pdf`) with your real controller script. the sim stands in for `pc_master` + `robot_slave`: same packets over TCP instead of COM9, so your poses, macros, grip logic, e-stop and rerun plots all run like on the robot.
 
 ![operator view](sim/view_operator.png)
 
@@ -143,18 +143,18 @@ py src/esp32_controller_armSeqTest.py
 | `[` / `]` | cameras: operator (default) / top / chase / arm close-up |
 | Esc | free mouse camera |
 
-controller works the same as on the robot ([controls](#controls)). zero the yaw (back) facing away from you, like at the competition.
+controller works the same as on the robot ([controls](#controls)). you start in your team's start area (`MY_TEAM` in `sim/config.py`: blue = area 2, top right on the drawing) and watch from your operator area, at the `OPERATOR_EDGE` side of that corner. the robot starts facing away from you, so zero the yaw (back) straight away, like at the competition. the top camera shows the field the same way up as the drawing.
 
 #### what is simulated
 - drive: the x-drive mixing, field oriented drive and PD heading lock, ported from `robot_slave.cpp` (`slave.py`). wheels ramped at 15 turns/s² (`WHEEL_RAMP`; the odrive config below says 10).
 - arm: joints follow your poses and speeds. the gripper hangs straight down at HOME (`HAND_PITCH`, `HAND_LEN`), so flat wooden blocks are gripped from above; wrist_rotate turns it about that vertical axis. gripping is simplified: close (GRIP) with an item between the jaws and it snaps on. the jaws stop at its width, so `if_slim` still finds the slim block.
 - uncapper: releasing a 500 ml bottle at the funnel (TO_UNCAPPER + OPEN) clamps it there, cap down. after servo 22 turns 1.5 turns, or 1.5 s, the cap drops into the basket. GRIP at the funnel takes the bottle back out.
 - basket: PICK_BASKET (LIFT then ROTATE_TO_BASKET) swings the gripper over it. OPEN there drops the item into the free slot nearest the jaws (2 x 2 per layer, `BASKET_GRID`); GRIP there takes the item in the slot nearest the jaws.
+- field (appendix 1): 5400 square. combustible bins along the top side, plastic on the right, lithium-ion batteries at the bottom, recyclable on the left. each side has 4 team bins (250 wide, 380 deep, 204 tall, team number shown as dots) in the drawing's order, with closed 320 gaps between them and a 12 mm sorting plate in front. the rest of the 400 edge band is the hatched slope, rising to 200 mm at the edge, and the robot stops against it. there are four 600 start areas and the 1200 waste scattering area; items drop inside its 1000 frame.
 - scoring (rule 4-5): +1 correct, -2 wrong, -5 battery wrong, -2 unseparated (capped bottle, cup with its lid), set multiplier (n+1), -10 once for dumping, -5 false start. results go to `sim/results.csv`.
 
 #### guesses to correct in `sim/config.py`
 - **arm geometry**: positions come from Robot V2 in fusion: turntable at the chassis centre, uncapper 140 mm to its right, storage tray 146 mm behind, turntable at 1/4 of the shoulder servo, HOME 30° right of straight ahead. the CAD has no link lengths, so `BOOM_LEN`, `WRIST_LEN`, `HAND_LEN` and the home angles were fitted so HOME reaches the floor, LIFT + ROTATE_TO_BASKET lands over the tray and TO_UNCAPPER over the funnel.
-- **bin layout**: the rulebook's field figure wasnt in the PDF; one category per side, 4 team bins each (`SIDE_OF_CATEGORY`, `BIN_ORDER`).
 - **wheels**: 4" direct drive (`WHEEL_DIAMETER`), 15 kg.
 - **cups**: lids cant be removed yet (no mechanism on the robot), so cups always score as unseparated.
 

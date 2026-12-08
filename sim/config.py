@@ -1,6 +1,6 @@
 """Every number the simulator uses, in one place. Units: metres, kg, seconds, radians unless the name says otherwise.
 
-Robot frame: x forward, y left, z up. World frame: x east, y north (away from the operator), z up; the field floor is
+Robot frame: x forward, y left, z up. World frame: x east, y north (right / up on the field drawing), z up; the field floor is
 z = 0 and the field is centred on the origin.
 """
 import math
@@ -15,34 +15,44 @@ SLAVE_PERIOD = 0.005        # robot_slave loop() rate in the sim (200 Hz)
 TELEM_PERIOD = 0.05         # sendTelemetry(): 20 Hz, like the firmware
 CONTROLLER_LOST_AFTER = 1.0 # robot_slave stops driving after this long without a packet
 
-# --- field (rulebook 2-1) ---
-FIELD = 4.6                 # 4600 x 4600 square
-WALL_H = 0.20
-WALL_T = 0.02
-FIELD_RAISE = 0.30          # the field sits ~300 mm above the venue floor
-START_AREA = 0.6            # 600 x 600 in each corner
-SCATTER = 1.2               # centre waste area
+# --- field (General Division Appendix 1, 31th_field_high_english.pdf) ---
+# World x = right on the drawing, y = up on the drawing, origin at the centre, so the top camera shows the drawing.
+FIELD = 5.4                 # 5400 x 5400 outer edge to outer edge, bins and slopes included
+EDGE = 0.4                  # perimeter band: the bin row in the middle of each side, slopes either side of it
+SLOPE_H = 0.20              # the hatched slopes rise from the floor to 200 mm at the outer edge over the 400 band
+FIELD_RAISE = 0.30          # the field sits 300 mm above the venue floor
+OPERATOR_BAND = 1.0         # operator area width outside the field
+START_AREA = 0.6            # 600 x 600, 400 in from both edges, one per corner
+SCATTER = 1.2               # centre waste scattering area
 DROP_FRAME = 1.0            # items are dropped inside a 1000 x 1000 frame (2-1-3)
-BIN_W, BIN_D, BIN_H = 0.380, 0.250, 0.204   # DAISO folding container, long side along the field edge
-BIN_GAP = 0.320             # between bins and beside them (outside the field, no-go)
-STEP_H = 0.012              # sorting area step (2-1-5)
+BIN_W, BIN_D, BIN_H = 0.250, 0.380, 0.204   # DAISO folding container: 250 along the edge, 380 deep, 204 tall
+BIN_GAP = 0.320             # between bins and beside them: closed off, category colour
+STEP_H = 0.012              # sorting area plates are a 12 mm step
+AREA_DEPTH = 0.6            # sorting area plate: 600 deep, starting 400 in from the edge
+AREA_LEN = {"north": 2.7, "south": 2.7, "east": 2.6, "west": 2.6}
 
-# Sorting areas: one per side, one category each, 4 team bins side by side (my reading of 2-1-4 / 4-5-6; the
-# official figure was not in the PDF). Side names are where the area sits seen from the operator.
 CATEGORIES = ["combustible", "plastic", "battery", "recyclable"]
-SIDE_OF_CATEGORY = {"recyclable": "north", "plastic": "east", "combustible": "south", "battery": "west"}
-TEAMS = ["red", "blue", "yellow", "green"]
+SIDE_OF_CATEGORY = {"combustible": "north", "plastic": "east", "battery": "south", "recyclable": "west"}
+CATEGORY_RGBA = {"combustible": (0.57, 0.82, 0.31, 1), "plastic": (1.0, 0.6, 1.0, 1),
+                 "battery": (0.0, 0.44, 0.75, 1), "recyclable": (0.71, 0.78, 0.91, 1)}
+# team = start area number on the drawing: 1 green (top left), 2 blue (top right), 3 red (bottom right), 4 yellow
+TEAMS = ["green", "blue", "red", "yellow"]
+TEAM_CORNER = {"green": "northwest", "blue": "northeast", "red": "southeast", "yellow": "southwest"}
 MY_TEAM = "blue"
-# bin order along each side, left to right seen from inside the field looking at the bins (fairness, 2-1-7)
+OPERATOR_EDGE = "north"     # which edge of your corner you stand at (your operator area runs along both)
+# bin order along each side as drawn: left to right on the top and bottom, top to bottom on the left and right
 BIN_ORDER = {
-    "north": ["red", "blue", "yellow", "green"],
-    "east":  ["blue", "yellow", "green", "red"],
-    "south": ["yellow", "green", "red", "blue"],
-    "west":  ["green", "red", "blue", "yellow"],
+    "north": ["green", "blue", "red", "yellow"],   # 1 2 3 4
+    "south": ["blue", "green", "yellow", "red"],   # 2 1 4 3
+    "west":  ["red", "blue", "green", "yellow"],   # 3 2 1 4
+    "east":  ["blue", "red", "yellow", "green"],   # 2 3 4 1
 }
 TEAM_RGBA = {"red": (0.85, 0.2, 0.2, 1), "blue": (0.2, 0.4, 0.9, 1), "yellow": (0.95, 0.8, 0.15, 1),
              "green": (0.2, 0.7, 0.3, 1)}
-START_CORNER = "southwest"  # nearest the operator; any of southwest / southeast / northwest / northeast
+# start area / operator area paint, as on the drawing
+TEAM_AREA_RGBA = {"green": (0.77, 0.88, 0.71, 1), "blue": (0.74, 0.84, 0.93, 1), "red": (1.0, 0.0, 0.0, 1),
+                  "yellow": (1.0, 1.0, 0.0, 1)}
+SCATTER_RGBA = (0.75, 0.56, 0.0, 1)
 
 # --- match (rulebook 4) ---
 MATCH_TIME = 120.0          # 120 = qualifying / repechage, 180 = final
