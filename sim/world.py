@@ -23,16 +23,20 @@ class Bin:
 
 
 def _side_frame(side):
-    """For a side: (outward normal, along-the-edge unit vector pointing to the bins' 'left' seen from inside)."""
-    return {"north": ((0, 1), (-1, 0)), "south": ((0, -1), (1, 0)),
-            "east": ((1, 0), (0, 1)), "west": ((-1, 0), (0, -1))}[side]
+    """For a side: (outward normal, the direction the drawing lists its bins in: left to right / top to bottom)."""
+    return {"north": ((0, 1), (1, 0)), "south": ((0, -1), (1, 0)),
+            "east": ((1, 0), (0, -1)), "west": ((-1, 0), (0, -1))}[side]
 
 
 def bin_centres_along():
-    """Bin centre offsets along a side: 4 bins with BIN_GAP between and beside them, centred."""
+    """Bin centre offsets along a side: 4 bins with BIN_GAP between and beside them, centred (2600 in all)."""
     span = 4 * C.BIN_W + 5 * C.BIN_GAP
     first = -span / 2 + C.BIN_GAP + C.BIN_W / 2
     return [first + k * (C.BIN_W + C.BIN_GAP) for k in range(4)]
+
+
+def bin_row_span():
+    return 4 * C.BIN_W + 5 * C.BIN_GAP
 
 
 def bins():
@@ -40,30 +44,45 @@ def bins():
     for cat in C.CATEGORIES:
         side = C.SIDE_OF_CATEGORY[cat]
         (nx, ny), (ax, ay) = _side_frame(side)
+        d = HALF - C.BIN_D / 2
         for k, s in enumerate(bin_centres_along()):
-            # 'left to right seen from inside looking out' = from +along... order[0] is leftmost
-            t = -s
-            d = HALF + C.BIN_D / 2
-            cx, cy = nx * d + ax * t, ny * d + ay * t
+            cx, cy = nx * d + ax * s, ny * d + ay * s
             hx = C.BIN_D / 2 if nx else C.BIN_W / 2
             hy = C.BIN_W / 2 if nx else C.BIN_D / 2
             out.append(Bin(C.BIN_ORDER[side][k], cat, side, cx, cy, hx, hy))
     return out
 
 
+def _corner_signs(team=None):
+    c = C.TEAM_CORNER[team or C.MY_TEAM]
+    return (1 if "east" in c else -1), (1 if "north" in c else -1)
+
+
+def _operator_edge():
+    """The edge the operator stands at: OPERATOR_EDGE if it is one of the team corner's two edges."""
+    corner = C.TEAM_CORNER[C.MY_TEAM]
+    if C.OPERATOR_EDGE in corner:
+        return C.OPERATOR_EDGE
+    return "north" if "north" in corner else "south"
+
+
 def start_pose():
-    """(x, y, yaw) of the robot in its start area, facing north (away from the operator)."""
-    sx = -1 if "west" in C.START_CORNER else 1
-    sy = -1 if "south" in C.START_CORNER else 1
-    c = HALF - C.START_AREA / 2
-    return sx * c, sy * c, math.pi / 2
+    """(x, y, yaw) of the robot in its team's start area, facing away from the operator."""
+    sx, sy = _corner_signs()
+    c = HALF - C.EDGE - C.START_AREA / 2
+    yaw = {"north": -math.pi / 2, "south": math.pi / 2, "east": math.pi, "west": 0.0}[_operator_edge()]
+    return sx * c, sy * c, yaw
 
 
 def operator_camera():
-    """Operator's eye: in the operation area beside the start corner, ~1.6 m above the venue floor."""
-    sx = -1 if "west" in C.START_CORNER else 1
-    sy = -1 if "south" in C.START_CORNER else 1
-    return sx * (HALF - 0.3), sy * (HALF + 0.7), C.EYE_HEIGHT - C.FIELD_RAISE   # just behind the start corner
+    """Operator's eye: in the team's operator area just outside the start corner, ~1.6 m above the venue floor."""
+    sx, sy = _corner_signs()
+    c = HALF - C.EDGE - C.START_AREA / 2
+    out = HALF + 0.5
+    z = C.EYE_HEIGHT - C.FIELD_RAISE
+    if _operator_edge() in ("north", "south"):
+        return sx * c, sy * out, z
+    return sx * out, sy * c, z
 
 
 def _f(v):
@@ -101,52 +120,101 @@ def _item_body(name, kind, pos):
             f'<geom name="{name}_g" {geom} mass="{s["mass"]}" friction="{C.ITEM_FRICTION} 0.01 0.001"/>{extra}</body>')
 
 
+def _xy(side, d, a):
+    """World (x, y) of a point `d` out from the centre towards `side` and `a` along it (drawing order)."""
+    (nx, ny), (ax, ay) = _side_frame(side)
+    return nx * d + ax * a, ny * d + ay * a
+
+
+def _hxy(side, hd, ha):
+    """World half extents of a box `hd` deep (towards the edge) and `ha` long (along it)."""
+    return (hd, ha) if side in ("east", "west") else (ha, hd)
+
+
 def _bin_body(b, i):
+    """Open-top container: white walls, team-coloured floor and rim, and the team number as dots on the field side."""
     t = 0.006
-    rgba = list(C.TEAM_RGBA[b.team])
-    rgba[3] = 0.85
-    g = []
-    g.append(f'<geom type="box" size="{b.hx:.4f} {b.hy:.4f} {t/2}" pos="0 0 {t/2}" rgba="{_rgba(rgba)}"/>')
+    white = "0.95 0.95 0.95 1"
+    team = _rgba(C.TEAM_RGBA[b.team])
+    g = [f'<geom type="box" size="{b.hx:.4f} {b.hy:.4f} {t/2}" pos="0 0 {t/2}" rgba="{team}"/>']
     for sx in (-1, 1):
         g.append(f'<geom type="box" size="{t/2} {b.hy:.4f} {C.BIN_H/2}" pos="{sx*(b.hx-t/2):.4f} 0 {C.BIN_H/2}" '
-                 f'rgba="{_rgba(rgba)}"/>')
+                 f'rgba="{white}"/>')
+        g.append(f'<geom type="box" size="{t/2+0.001} {b.hy:.4f} 0.01" pos="{sx*(b.hx-t/2):.4f} 0 {C.BIN_H-0.01}" '
+                 f'rgba="{team}" contype="0" conaffinity="0"/>')
     for sy in (-1, 1):
         g.append(f'<geom type="box" size="{b.hx:.4f} {t/2} {C.BIN_H/2}" pos="0 {sy*(b.hy-t/2):.4f} {C.BIN_H/2}" '
-                 f'rgba="{_rgba(rgba)}"/>')
-    # stand down to the venue floor, and a category label strip on the rim facing the field
-    g.append(f'<geom type="box" size="{b.hx*0.8:.4f} {b.hy*0.8:.4f} {C.FIELD_RAISE/2}" pos="0 0 {-C.FIELD_RAISE/2}" '
-             f'rgba="0.3 0.3 0.3 1"/>')
+                 f'rgba="{white}"/>')
+        g.append(f'<geom type="box" size="{b.hx:.4f} {t/2+0.001} 0.01" pos="0 {sy*(b.hy-t/2):.4f} {C.BIN_H-0.01}" '
+                 f'rgba="{team}" contype="0" conaffinity="0"/>')
+    # team number (1-4, as on the drawing) as dots on the wall facing the field
+    (nx, ny), (ax, ay) = _side_frame(b.side)
+    n = C.TEAMS.index(b.team) + 1
+    for k in range(n):
+        o = (k - (n - 1) / 2) * 0.04
+        fx, fy = -nx * (b.hx + 0.001) + ax * o, -ny * (b.hy + 0.001) + ay * o
+        g.append(f'<geom type="sphere" size="0.012" pos="{fx:.4f} {fy:.4f} {C.BIN_H*0.6:.4f}" rgba="0.1 0.1 0.1 1" '
+                 f'contype="0" conaffinity="0"/>')
     return f'<body name="bin_{i}" pos="{b.cx:.4f} {b.cy:.4f} 0">{"".join(g)}</body>'
 
 
-def _walls(bin_list):
-    """Wall segments around the field with an opening in front of each bin."""
-    out = []
-    n = 0
+def _slope_meshes():
+    """Hatched slopes: on each side, from the corner to the bin row, rising from the floor 400 in to SLOPE_H at the
+    outer edge; neighbouring sides meet on the corner diagonal. (mesh assets, absolute coordinates)"""
+    assets, geoms = [], []
+    o, i = HALF, HALF - C.EDGE
+    end = bin_row_span() / 2
     for side in ("north", "south", "east", "west"):
-        (nx, ny), (ax, ay) = _side_frame(side)
-        openings = sorted((-s - C.BIN_W / 2, -s + C.BIN_W / 2) for s in bin_centres_along())
-        cuts = [-HALF - C.WALL_T]
-        for a, b in openings:
-            cuts += [a, b]
-        cuts.append(HALF + C.WALL_T)
-        for a, b in zip(cuts[0::2], cuts[1::2]):
-            mid, half = (a + b) / 2, (b - a) / 2
-            d = HALF + C.WALL_T / 2
-            cx, cy = nx * d + ax * mid, ny * d + ay * mid
-            hx = C.WALL_T / 2 if nx else half
-            hy = half if nx else C.WALL_T / 2
-            out.append(f'<geom name="wall_{n}" type="box" size="{hx:.4f} {hy:.4f} {C.WALL_H/2}" '
-                       f'pos="{cx:.4f} {cy:.4f} {C.WALL_H/2}" material="wood"/>')
-            n += 1
-        # sorting area step in front of the bins (inside the field)
-        span = 4 * C.BIN_W + 3 * C.BIN_GAP          # just the bins, clear of the corner start areas
-        d = HALF - 0.125
-        cx, cy = nx * d, ny * d
-        hx = 0.125 if nx else span / 2
-        hy = span / 2 if nx else 0.125
-        out.append(f'<geom type="box" size="{hx:.4f} {hy:.4f} {C.STEP_H/2}" pos="{cx:.4f} {cy:.4f} {C.STEP_H/2}" '
-                   f'rgba="0.45 0.45 0.5 1"/>')
+        for sgn in (-1, 1):
+            a0, a1 = sgn * HALF, sgn * end
+            pts = [(*_xy(side, o, a0), 0), (*_xy(side, o, a1), 0), (*_xy(side, o, a0), C.SLOPE_H),
+                   (*_xy(side, o, a1), C.SLOPE_H), (*_xy(side, i, sgn * i), 0), (*_xy(side, i, a1), 0)]
+            name = f"slope_{side}_{'a' if sgn < 0 else 'b'}"
+            assets.append(f'<mesh name="{name}" vertex="{" ".join(_f(p) for p in pts)}"/>')
+            geoms.append(f'<geom type="mesh" mesh="{name}" material="slope"/>')
+    return "".join(assets), "".join(geoms)
+
+
+def _field_layout():
+    """Bin rows (closed-off category-coloured gaps between the bins), sorting area plates, start areas, the
+    waste scattering area and the operator areas outside, as in the drawing."""
+    out = []
+    span = bin_row_span()
+    vis = 'contype="0" conaffinity="0"'
+    for cat in C.CATEGORIES:
+        side = C.SIDE_OF_CATEGORY[cat]
+        col = _rgba(C.CATEGORY_RGBA[cat])
+        # the 320 gaps either side of each bin: closed blocks, black edge on the field side
+        for k in range(5):
+            a = -span / 2 + C.BIN_GAP / 2 + k * (C.BIN_GAP + C.BIN_W)
+            x, y = _xy(side, HALF - C.BIN_D / 2, a)
+            hx, hy = _hxy(side, C.BIN_D / 2, C.BIN_GAP / 2)
+            out.append(f'<geom type="box" size="{hx:.4f} {hy:.4f} {C.BIN_H/2}" pos="{x:.4f} {y:.4f} {C.BIN_H/2}" '
+                       f'rgba="{col}"/>')
+            x, y = _xy(side, HALF - C.BIN_D - 0.004, a)
+            hx, hy = _hxy(side, 0.004, C.BIN_GAP / 2)
+            out.append(f'<geom type="box" size="{hx:.4f} {hy:.4f} {C.BIN_H/2 + 0.003}" '
+                       f'pos="{x:.4f} {y:.4f} {C.BIN_H/2 + 0.003}" rgba="0.05 0.05 0.05 1" {vis}/>')
+        # sorting area plate (12 mm step) in front of the bins
+        x, y = _xy(side, HALF - C.EDGE - C.AREA_DEPTH / 2, 0)
+        hx, hy = _hxy(side, C.AREA_DEPTH / 2, C.AREA_LEN[side] / 2)
+        out.append(f'<geom name="area_{cat}" type="box" size="{hx:.4f} {hy:.4f} {C.STEP_H/2}" '
+                   f'pos="{x:.4f} {y:.4f} {C.STEP_H/2}" rgba="{col}" friction="1 0.01 0.001"/>')
+    c = HALF - C.EDGE - C.START_AREA / 2
+    band = C.OPERATOR_BAND
+    zv = -C.FIELD_RAISE + 0.001
+    for team in C.TEAMS:
+        sx, sy = _corner_signs(team)
+        col = _rgba(C.TEAM_AREA_RGBA[team])
+        out.append(f'<geom type="box" size="{C.START_AREA/2} {C.START_AREA/2} 0.0006" pos="{sx*c} {sy*c} 0.0006" '
+                   f'rgba="{col}" {vis}/>')
+        # operator area: an L outside the team's corner, half of each of the two sides
+        out.append(f'<geom type="box" size="{(HALF + band)/2:.4f} {band/2} 0.001" '
+                   f'pos="{sx*(HALF + band)/2:.4f} {sy*(HALF + band/2):.4f} {zv}" rgba="{col}" {vis}/>')
+        out.append(f'<geom type="box" size="{band/2} {HALF/2:.4f} 0.001" '
+                   f'pos="{sx*(HALF + band/2):.4f} {sy*HALF/2:.4f} {zv}" rgba="{col}" {vis}/>')
+    out.append(f'<geom type="box" size="{C.SCATTER/2} {C.SCATTER/2} 0.0006" pos="0 0 0.0006" '
+               f'rgba="{_rgba(C.SCATTER_RGBA)}" {vis}/>')
     return "".join(out)
 
 
@@ -233,37 +301,32 @@ def build_xml():
     items = []
     for n, (name, kind) in enumerate(item_specs()):
         items.append(_item_body(name, kind, (20 + (n % 10) * 0.2, 20 + (n // 10) * 0.2, -C.FIELD_RAISE + 0.05)))
-    marks = []
-    for sx in (-1, 1):
-        for sy in (-1, 1):
-            c = HALF - C.START_AREA / 2
-            marks.append(f'<geom type="box" size="{C.START_AREA/2} {C.START_AREA/2} 0.0005" '
-                         f'pos="{sx*c} {sy*c} 0.0005" rgba="1 1 1 0.15" contype="0" conaffinity="0"/>')
-    marks.append(f'<geom type="box" size="{C.SCATTER/2} {C.SCATTER/2} 0.0005" pos="0 0 0.0005" '
-                 f'rgba="1 1 1 0.08" contype="0" conaffinity="0"/>')
+    slope_assets, slopes = _slope_meshes()
     return f"""<mujoco model="tsuyama_robocon_2026">
   <compiler angle="degree" autolimits="true"/>
   <option timestep="{C.PHYSICS_DT}" integrator="implicitfast" cone="elliptic"/>
   <visual><global offwidth="1600" offheight="900"/><quality shadowsize="4096"/>
-    <headlight ambient="0.45 0.45 0.45" diffuse="0.5 0.5 0.5"/></visual>
+    <headlight ambient="0.35 0.35 0.35" diffuse="0.3 0.3 0.3" specular="0 0 0"/></visual>
   <asset>
     <texture name="sky" type="skybox" builtin="gradient" rgb1="0.35 0.4 0.5" rgb2="0.1 0.1 0.12" width="256" height="256"/>
-    <texture name="carpet" type="2d" builtin="checker" rgb1="0.22 0.32 0.25" rgb2="0.2 0.3 0.23" width="512" height="512"/>
-    <material name="carpet" texture="carpet" texrepeat="8 8"/>
+    <texture name="floor" type="2d" builtin="checker" rgb1="0.86 0.86 0.86" rgb2="0.83 0.83 0.83" width="512" height="512"/>
+    <material name="floor" texture="floor" texrepeat="9 9"/>
+    <material name="slope" rgba="0.62 0.62 0.64 1"/>
+    {slope_assets}
     <texture name="hall" type="2d" builtin="checker" rgb1="0.35 0.35 0.37" rgb2="0.3 0.3 0.32" width="512" height="512"/>
     <material name="hall" texture="hall" texrepeat="40 40"/>
     <material name="wood" rgba="0.72 0.55 0.35 1"/>
   </asset>
   <worldbody>
-    <light pos="0 0 6" dir="0 0 -1" diffuse="0.7 0.7 0.7" castshadow="true"/>
+    <light pos="0 0 6" dir="0 0 -1" diffuse="0.45 0.45 0.45" specular="0.05 0.05 0.05" castshadow="true"/>
     <geom name="venue" type="plane" size="20 20 0.1" pos="0 0 {-C.FIELD_RAISE}" material="hall"/>
-    <geom name="field" type="box" size="{HALF} {HALF} {C.FIELD_RAISE/2}" pos="0 0 {-C.FIELD_RAISE/2}" material="carpet" friction="1 0.01 0.001"/>
-    {"".join(marks)}
-    {_walls(bl)}
+    <geom name="field" type="box" size="{HALF} {HALF} {C.FIELD_RAISE/2}" pos="0 0 {-C.FIELD_RAISE/2}" material="floor" friction="1 0.01 0.001"/>
+    {_field_layout()}
+    {slopes}
     {"".join(_bin_body(b, i) for i, b in enumerate(bl))}
     <body name="look" mocap="true" pos="{1.0 * (1 if ox > 0 else -1)} {1.0 * (1 if oy > 0 else -1)} 0"/>
     <camera name="operator" pos="{ox:.3f} {oy:.3f} {oz:.3f}" mode="targetbody" target="look" fovy="{C.OPERATOR_FOVY}"/>
-    <camera name="top" pos="0 0 6.8" xyaxes="1 0 0 0 1 0" fovy="45"/>
+    <camera name="top" pos="0 0 8.2" xyaxes="1 0 0 0 1 0" fovy="45"/>
     {_robot(x, y, yaw)}
     {"".join(items)}
   </worldbody>
