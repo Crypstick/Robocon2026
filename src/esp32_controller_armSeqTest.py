@@ -250,7 +250,7 @@ class by:
 HOME = pose([1250,  3170,   1000,   None, 1625, None],    speed=[400, 1040, 4000, 4000, 2000, 500])
 HOME_HOLDING = pose([None] + HOME["pos"][1:], speed=HOME["speed"])   # HOME, gripper left as it is
 LIFT = pose([None, 2158, None, None, None, None], speed=[0,2500,1500,0, 300, 0]) #2.0:1.00 ratioR
-LIFT_DEPOSIT = pose([None, 2500, 3711, None, 2286, None], speed=[0,1000,1500,0, 2000, 0])  #2.0:1.00 ratioR (from front)
+LIFT_DEPOSIT = pose([None, 2500, 1000, None, 2286, None], speed=[0,1000,1500,0, 2000, 0])  #2.0:1.00 ratioR (from front)
 TO_UNCAPPER = pose([None, 2200, 3911, None, 2015, None], speed=[1905,500,4000,0, 0, 0])  #127:493:261 rtio
 TO_UNCAPPER_2 = pose([None, 2200, None, None, 1865, None], speed=[1905,500,4000,0, 0, 0])  #127:493:261 rtio
 AWAY_FROM_UNCAPPER = pose([None, 2200, None, None, 2230, None], speed=[1905,500,4000,0, 0, 0])
