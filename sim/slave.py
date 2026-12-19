@@ -17,6 +17,7 @@ ODRIVE_CLOSED_LOOP = 8
 
 
 DEFAULT_LIM = (-30719, 30719)   # multi-turn range, for servos ARM_CFG gives no limits for
+MANUAL_LINK_LOST = 0.3          # s, MANUAL_LINK_LOST_MS in the firmware
 
 
 class RobotSlave:
@@ -28,7 +29,10 @@ class RobotSlave:
         self.lims = {}               # per servo id (min, max) from ARM_CFG; others use DEFAULT_LIM
         self.grip_load, self.grip_load_ms, self.grip_hold_max, self.grip_timeout_ms = 600, 150, 800, 5000
         self.arm_last_n = -1
-        self.pending = None          # (use, pos, speed, acc, grip) or ("stop", mask)
+        self.pending = None          # (use, pos, speed, acc, grip, rel, manual) or ("stop", mask)
+        self.manual_ids = set()      # servos on their way to a manual-mode goal (armManualMask)
+        # uncap (ARM_UNCAP): no wrist load in the sim, so the cap simply comes off after CAP_OFF_TURNS uncapper turns
+        self.cap_state, self.cap_tries, self.cap = proto.CAP_IDLE, 0, None
         self.rx_dropped = 0
         self.tx_seq = 0
         # servos by id: present position, goal, speed (steps/s)
@@ -44,6 +48,7 @@ class RobotSlave:
         self.grip_block = None       # gripper can't close past this (something is between the jaws)
         self.grip_stop_pos = proto.GRIP_POS_UNKNOWN
         self.grip_load_now = C.GRIP_FREE_LOAD
+        self.start_token, self.start_mask, self.start_pos = 0, 0, {}   # start-relative servos (ArmConfigTail)
         self.events = []             # ("gripped",) for the simulator
 
     def reset_drive(self):
@@ -72,13 +77,20 @@ class RobotSlave:
         for rtype, p in records:
             if rtype == proto.CMD and len(p) == proto.CMD_FMT.size:
                 tv, ta, cr, _buttons, flags = proto.CMD_FMT.unpack(p)
+                if not (math.isfinite(tv) and math.isfinite(ta) and math.isfinite(cr)):
+                    continue
                 self.trans_vel, self.trans_angle, self.cmd_rot = tv, ta, cr
                 self.zero_yaw_cmd = bool(flags & proto.CMD_ZERO_YAW)
             elif rtype == proto.ARM_TGT and len(p) >= proto.ARM_HEAD_FMT.size:
-                n, flags, mask, count = proto.ARM_HEAD_FMT.unpack(p[:5])
-                if count > proto.ARM_MAX or len(p) != 5 + count * proto.ARM_SERVO_FMT.size:
+                n, flags, mask, rel_mask, count = proto.ARM_HEAD_FMT.unpack(p[:proto.ARM_HEAD_FMT.size])
+                if flags & proto.ARM_UNCAP:
+                    if len(p) == proto.ARM_HEAD_FMT.size + proto.UNCAP_FMT.size and n != self.arm_last_n:
+                        self.arm_last_n = n
+                        self.pending = ("uncap", proto.UNCAP_FMT.unpack(p[proto.ARM_HEAD_FMT.size:]))
                     continue
-                self.arm_receive(n, flags, mask, count, p[5:])
+                if count > proto.ARM_MAX or len(p) != proto.ARM_HEAD_FMT.size + count * proto.ARM_SERVO_FMT.size:
+                    continue
+                self.arm_receive(n, flags, mask, count, p[proto.ARM_HEAD_FMT.size:], rel_mask)
             elif rtype == proto.ARM_CFG and len(p) >= 1 and 1 <= p[0] <= proto.ARM_MAX \
                     and len(p) == 1 + p[0] * (1 + proto.ARM_LIM_FMT.size) + proto.ARM_CFG_TAIL_FMT.size:
                 k = p[0]
@@ -89,14 +101,21 @@ class RobotSlave:
                     off += proto.ARM_LIM_FMT.size
                     if (lo, hi) != (0, 0):               # (0, 0) = keep what the servo has stored
                         self.lims[sid] = (lo, hi)
-                kp, ki, kd, gl, glms, ghm, gto = proto.ARM_CFG_TAIL_FMT.unpack(p[off:])
+                kp, ki, kd, gl, glms, ghm, gto, *_stall, start_mask, start_token = \
+                    proto.ARM_CFG_TAIL_FMT.unpack(p[off:])   # no stalls in the sim
+                if start_token != self.start_token:   # the PC script (re)started: read the start-relative servos
+                    self.start_token = start_token
+                    self.start_pos = {sid: round(self.servo[sid]["pos"]) for i, sid in enumerate(ids)
+                                      if start_mask >> i & 1 and sid in self.servo}
+                self.start_mask = start_mask
                 self.arm_ids = ids
-                self.kp, self.ki, self.kd = kp, ki, kd
+                if math.isfinite(kp) and math.isfinite(kd):
+                    self.kp, self.ki, self.kd = kp, ki, kd
                 self.grip_load, self.grip_load_ms, self.grip_hold_max, self.grip_timeout_ms = gl, glms, ghm, gto
         self.last_message = now
 
     # ---- armReceive() ----
-    def arm_receive(self, n, flags, mask, count, body):
+    def arm_receive(self, n, flags, mask, count, body, rel_mask=0):
         if n == self.arm_last_n:
             return                                   # a resend of the target we already have
         self.arm_last_n = n
@@ -108,7 +127,13 @@ class RobotSlave:
             p, s, a = proto.ARM_SERVO_FMT.unpack(body[i * 5:i * 5 + 5])
             use.append(bool(mask & (1 << i)))
             pos.append(p), speed.append(s), acc.append(a)
-        self.pending = (use, pos, speed, acc, bool(flags & proto.ARM_GRIP))
+        rel = [bool(rel_mask & (1 << i)) for i in range(count)]
+        if flags & proto.ARM_SQUEEZE:
+            return                                   # torque limit only: nothing moves
+        if flags & (proto.ARM_SPIN | proto.ARM_SPIN_STOP):
+            self.pending = ("spin", use, speed, bool(flags & proto.ARM_SPIN))
+            return
+        self.pending = (use, pos, speed, acc, bool(flags & proto.ARM_GRIP), rel, bool(flags & proto.ARM_MANUAL))
 
     def _idx(self, sid):
         return self.arm_ids.index(sid) if sid in self.arm_ids else -1
@@ -119,6 +144,17 @@ class RobotSlave:
             return
         pend, self.pending = self.pending, None
         gi = self._idx(self.gripper_id)
+        if pend[0] == "uncap":
+            v = pend[1]
+            if max(v[0], v[1]) >= len(self.arm_ids):
+                self.cap_state = proto.CAP_STOPPED
+                return
+            self.cap = {"uncap": self.arm_ids[v[1]], "speed": max(-C.SERVO_MAX_SPEED, min(C.SERVO_MAX_SPEED, v[2])), "detect": v[4], "cap_turns": v[17] / 100,
+                        "timeout": v[18] / 1000, "start": now, "turned": 0.0}
+            self.cap_state, self.cap_tries = proto.CAP_RUNNING, 0
+            return
+        if self.cap is not None and (pend[0] == "stop" or (pend[0] != "spin" and self._cap_servo_used(pend[0]))):
+            self.cap, self.cap_state = None, proto.CAP_STOPPED   # e-stop, or a new goal for the uncapper
         if pend[0] == "stop":
             mask = pend[1]
             if self.grip_active and (mask == 0 or (gi >= 0 and mask & (1 << gi))):
@@ -127,8 +163,19 @@ class RobotSlave:
             for i, sid in enumerate(self.arm_ids):
                 if sid in self.servo and (mask == 0 or mask & (1 << i)):
                     self.servo[sid]["goal"] = self.servo[sid]["pos"]
+                    self.manual_ids.discard(sid)
+                    self.servo[sid]["spin"] = False
             return
-        use, pos, speed, acc, grip = pend
+        if pend[0] == "spin":                        # velocity mode: a goal far away at that speed / stop here
+            _, use, speed, on = pend
+            for i, sid in enumerate(self.arm_ids[:len(use)]):
+                if use[i] and sid in self.servo:
+                    s = self.servo[sid]
+                    s["spin"] = on and speed[i] != 0
+                    s["goal"] = s["pos"] + (1e6 if speed[i] > 0 else -1e6) if s["spin"] else s["pos"]
+                    s["speed"] = float(min(abs(speed[i]), C.SERVO_MAX_SPEED) or C.SERVO_MAX_SPEED)
+            return
+        use, pos, speed, acc, grip, rel, manual = pend
         if gi >= 0 and gi < len(use) and use[gi]:
             if self.grip_active:
                 self.grip_active = False             # a new goal for the gripper replaces the grip
@@ -139,13 +186,32 @@ class RobotSlave:
             if use[i] and sid in self.servo:
                 lo, hi = self.lims.get(sid, DEFAULT_LIM)
                 s = self.servo[sid]
-                s["goal"] = float(max(lo, min(hi, pos[i])))
-                s["speed"] = float(abs(speed[i]) or C.SERVO_MAX_SPEED)
+                if not rel[i] and self.start_mask >> i & 1:
+                    if sid not in self.start_pos:
+                        continue                         # start not read: goal skipped
+                    target = self.start_pos[sid] + pos[i]
+                else:
+                    target = s["pos"] + pos[i] if rel[i] else pos[i]   # by(...): current position + amount
+                s["goal"] = float(max(lo, min(hi, target)))
+                if manual:
+                    self.manual_ids.add(sid)
+                else:
+                    self.manual_ids.discard(sid)
+                s["spin"] = False
+                s["speed"] = float(min(abs(speed[i]), C.SERVO_MAX_SPEED) or C.SERVO_MAX_SPEED)
         if grip:
             for i, sid in enumerate(self.arm_ids[:len(use)]):
                 if use[i]:
                     self.grip_begin(sid, now)
                     break
+
+    # ---- armManualLinkCheck() ----
+    def manual_link_check(self, now):
+        if now - self.last_message <= MANUAL_LINK_LOST:
+            return
+        for sid in self.manual_ids:
+            self.servo[sid]["goal"] = self.servo[sid]["pos"]
+        self.manual_ids.clear()
 
     # ---- gripBegin() / gripPoll() ----
     def grip_begin(self, sid, now):
@@ -200,6 +266,39 @@ class RobotSlave:
                 elif not closes_up and s["pos"] < self.grip_block:
                     s["pos"] = float(self.grip_block)
 
+    CAP_OFF_TURNS = 2.5
+
+    def _cap_servo_used(self, use):
+        i = self._idx(self.cap["uncap"])
+        return 0 <= i < len(use) and use[i]
+
+    def cap_step(self, now, dt):
+        """Uncapper turns at its speed; the lid comes off after CAP_OFF_TURNS (a 'try' every second)."""
+        c = self.cap
+        if c is None:
+            return
+        c["turned"] += abs(c["speed"]) * dt / 4096
+        s = self.servo.get(c["uncap"])
+        if s is not None:                           # the uncapper really turns (the field watches it for the cap)
+            s["pos"] += c["speed"] * dt
+            s["goal"] = s["pos"]
+        self.cap_tries = int(now - c["start"])
+        done = c["turned"] >= (self.CAP_OFF_TURNS if c["detect"] else c["cap_turns"])
+        if done:
+            self.cap_state = proto.CAP_LID_OFF if c["detect"] else proto.CAP_TURNS_DONE
+            self.cap = None
+        elif now - c["start"] >= c["timeout"]:
+            self.cap_state, self.cap = proto.CAP_TIMEOUT, None
+
+    def moving_mask(self):
+        """Telem.armMoving: servos still more than 20 steps from their position goal (not spinning)."""
+        mask = 0
+        for i, sid in enumerate(self.arm_ids):
+            s = self.servo.get(sid)
+            if s and not s.get("spin") and abs(s["goal"] - s["pos"]) > 20:
+                mask |= 1 << i
+        return mask
+
     def steps_by_role(self):
         return {role: self.servo[sid]["pos"] for role, sid in C.SERVO_IDS.items()}
 
@@ -248,7 +347,8 @@ class RobotSlave:
         tr = v * math.cos(a) + r + corr
         bl = v * math.cos(a) - r - corr
         br = v * math.sin(a) + r + corr
-        self.wheel_cmd = [-tr, tl, bl, -br]          # TRodrv1, TLodrv2, BLodrv3, BRodrv4 setVelocity()
+        top = C.WHEEL_SPEED_MAX
+        self.wheel_cmd = [max(-top, min(top, w)) for w in (-tr, tl, bl, -br)]   # TRodrv1, TLodrv2, BLodrv3, BRodrv4 setVelocity()
 
     def chassis_twist(self):
         """Ramped wheel speeds -> robot-frame velocity (forward m/s, left m/s, counter-clockwise rad/s).
@@ -269,6 +369,9 @@ class RobotSlave:
         if self.boot_time is None:
             self.boot_time = now
         gp = self.grip_stop_pos
+        gi = self._idx(self.gripper_id)
+        if gp != proto.GRIP_POS_UNKNOWN and gi >= 0 and self.start_mask >> gi & 1 and self.gripper_id in self.start_pos:
+            gp -= self.start_pos[self.gripper_id]   # from the start, like the robot
         t = proto.TELEM_FMT.pack(
             *self.wheel, 0, 0, 0, 0, *([ODRIVE_CLOSED_LOOP] * 4),
             self.heading_target, self.current_yaw, self.heading_corr,
@@ -277,7 +380,8 @@ class RobotSlave:
             self.grip_state, int(self.grip_load_now if self.grip_state in (proto.GRIP_CLOSING, proto.GRIP_GRIPPED)
                                  and self.grip_block is not None else C.GRIP_FREE_LOAD),
             int((now - self.boot_time) * 1000) & 0xFFFFFFFF, 1, 0, 0,
-            gp if gp is not None else proto.GRIP_POS_UNKNOWN)
+            gp if gp is not None else proto.GRIP_POS_UNKNOWN, 0, 0, self.moving_mask(), self.cap_state,
+            min(self.cap_tries, 255))
         pkt = proto.encode_packet(self.tx_seq, [(proto.TELEM, t)])
         self.tx_seq = (self.tx_seq + 1) & 0xFF
         return proto.frame(pkt)
@@ -285,5 +389,7 @@ class RobotSlave:
     def step(self, now, dt, raw_yaw, contact_steps):
         self.drive(now, dt, raw_yaw)
         self.arm_apply(now)
+        self.manual_link_check(now)
+        self.cap_step(now, dt)
         self.move_servos(dt)
         self.grip_poll(now, contact_steps)

@@ -10,6 +10,7 @@ platformio_override.ini
 
 # simulator match results
 sim/results.csv
+sim/results_lan.csv
 
 # rerun recordings (written by the controller script every run)
 *.rrd

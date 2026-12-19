@@ -24,7 +24,7 @@ def grip_point(steps):
     yaw, phi = a["shoulder"], a["elbow"]
     b = phi + a["wrist"]
     j = b + C.HAND_PITCH          # the jaws' direction (pitch from horizontal)
-    reach = C.BOOM_LEN * math.cos(phi) + C.WRIST_LEN * math.cos(b) + C.HAND_LEN * math.cos(j)
+    reach = C.PIVOT_FORWARD + C.BOOM_LEN * math.cos(phi) + C.WRIST_LEN * math.cos(b) + C.HAND_LEN * math.cos(j)
     up = C.BOOM_LEN * math.sin(phi) + C.WRIST_LEN * math.sin(b) + C.HAND_LEN * math.sin(j)
     base = np.array(C.ARM_BASE) + [0, 0, C.PIVOT_UP]
     p = base + [reach * math.cos(yaw), reach * math.sin(yaw), up]
@@ -33,15 +33,25 @@ def grip_point(steps):
 
 
 def jaw_gap(gripper_steps):
-    """Jaw gap (m) for a gripper servo position."""
-    f = (C.GRIP_CLOSED_STEPS - gripper_steps) / (C.GRIP_CLOSED_STEPS - C.GRIP_OPEN_STEPS)
-    return max(0.0, min(1.0, f)) * C.GRIP_MAX_WIDTH
+    """Jaw gap (m) for a gripper servo position (GRIP_GAP_TABLE)."""
+    t = C.GRIP_GAP_TABLE
+    if gripper_steps <= t[0][0]:
+        return t[0][1]
+    for (s0, g0), (s1, g1) in zip(t, t[1:]):
+        if gripper_steps <= s1:
+            return g0 + (g1 - g0) * (gripper_steps - s0) / (s1 - s0)
+    return 0.0
 
 
 def steps_for_gap(gap):
     """Gripper servo position where the jaws touch something `gap` wide."""
-    f = max(0.0, min(1.0, gap / C.GRIP_MAX_WIDTH))
-    return round(C.GRIP_CLOSED_STEPS - f * (C.GRIP_CLOSED_STEPS - C.GRIP_OPEN_STEPS))
+    t = C.GRIP_GAP_TABLE
+    if gap >= t[0][1]:
+        return t[0][0]
+    for (s0, g0), (s1, g1) in zip(t, t[1:]):
+        if gap >= g1:
+            return round(s0 + (s1 - s0) * (g0 - gap) / (g0 - g1))
+    return t[-1][0]
 
 
 def uncapper_site():

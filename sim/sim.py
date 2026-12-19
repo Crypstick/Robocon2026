@@ -1,5 +1,6 @@
-"""Physics + robot + items: drives the chassis from the ported robot_slave, moves the arm, and does the simplified
-pick (snap to the jaws), uncap (servo 22 / dwell at the funnel) and basket logic."""
+"""Physics + robots + items. Robot: one team's robot, drives the chassis from the ported robot_slave, moves the arm, and
+does the simplified pick (snap to the jaws), uncap (servo 22 / dwell at the funnel) and basket logic. Simulation: the field
+they share, one robot (run.py) or one per team (host.py)."""
 import math
 import random
 
@@ -29,6 +30,12 @@ def quat_axis(axis, ang):
     return np.array([math.cos(ang / 2), axis[0] * s, axis[1] * s, axis[2] * s])
 
 
+def set_collisions(m, contype, on):
+    """Switch geoms on / off for contacts; contype: geom -> its (contype, conaffinity) when on."""
+    for g, (ct, ca) in contype.items():
+        m.geom_contype[g], m.geom_conaffinity[g] = (ct, ca) if on else (0, 0)
+
+
 class Item:
     def __init__(self, m, name, kind):
         self.name, self.kind = name, kind
@@ -49,6 +56,7 @@ class Item:
         self.capped = bool(self.spec.get("capped"))
         self.lidded = bool(self.spec.get("lidded"))
         self.rel_quat = np.array([1.0, 0, 0, 0])
+        self.last_team = None       # whose robot gripped it last: pays the penalties for it
 
     @property
     def label(self):
@@ -61,28 +69,34 @@ class Item:
         return base
 
 
-class Simulation:
-    def __init__(self, seed=None):
-        self.m = mujoco.MjModel.from_xml_string(world.build_xml())
-        self.d = mujoco.MjData(self.m)
-        m = self.m
-        jn = lambda n: mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, n)
-        self.j = {n: (m.jnt_qposadr[jn(n)], m.jnt_dofadr[jn(n)]) for n in
-                  ("rx", "ry", "ryaw", "j_shoulder", "j_elbow", "j_wrist", "j_roll", "j_jaw_l", "j_jaw_r", "j_uncapper")}
-        self.robot_bid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "robot")
-        self.grip_sid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, "grip")
-        self.basket_sid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, "basket_site")
-        self.funnel_sid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, "funnel_site")
-        self.look_mocap = m.body_mocapid[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "look")]
-        self.start = world.start_pose()
-        self.items = [Item(m, n, k) for n, k in world.item_specs()]
-        self.bins = world.bins()
+class Robot:
+    JOINTS = ("rx", "ry", "ryaw", "j_shoulder", "j_elbow", "j_wrist", "j_roll", "j_jaw_l", "j_jaw_r", "j_uncapper")
+
+    def __init__(self, sim, team, i):
+        self.sim, self.team = sim, team
+        m = self.m = sim.m
+        self.d = sim.d
+        find = lambda kind, part: mujoco.mj_name2id(m, kind, world.robot_part(team, part))
+        self.j = {}
+        for n in self.JOINTS:
+            jid = find(mujoco.mjtObj.mjOBJ_JOINT, n)
+            self.j[n] = (m.jnt_qposadr[jid], m.jnt_dofadr[jid])
+        self.bid = find(mujoco.mjtObj.mjOBJ_BODY, "robot")
+        self.grip_sid = find(mujoco.mjtObj.mjOBJ_SITE, "grip")
+        self.basket_sid = find(mujoco.mjtObj.mjOBJ_SITE, "basket_site")
+        self.funnel_sid = find(mujoco.mjtObj.mjOBJ_SITE, "funnel_site")
+        self.chassis = find(mujoco.mjtObj.mjOBJ_GEOM, "chassis")
+        self.contype = {self.chassis: (m.geom_contype[self.chassis], m.geom_conaffinity[self.chassis])}
+        self.start = world.start_pose(team)
+        self.away = 60.0 + 2 * i     # m to the side: where it waits, out of sight, while nobody plays this team
+        self.active = True           # on the field
         self.slave = RobotSlave()
-        self.time = 0.0
-        self.messages = []           # (time, text) shown on screen for a few seconds
-        self.game = Game(self)
-        self.next_slave = 0.0
-        self.next_telem = 0.0
+        self.clear()
+
+    def say(self, text):
+        self.sim.say(text, self.team)
+
+    def clear(self):
         self.held = None
         self.in_uncapper = None       # 500 ml bottle clamped in the uncapper
         self.basket = []
@@ -90,18 +104,13 @@ class Simulation:
         self.uncap_dwell = 0.0
         self.uncap_turned = 0.0
         self.last_uncapper_pos = None
-        self.rng = random.Random(seed)
-        self.reset_match()
 
     # ---------------- match control ----------------
-    def say(self, text):
-        self.messages.append((self.time, text))
-        print(f"[sim] {text}")
-
-    def reset_match(self):
-        mujoco.mj_resetData(self.m, self.d)
-        self.held, self.basket, self.candidate, self.in_uncapper = None, [], None, None
-        self.uncap_dwell = self.uncap_turned = 0.0
+    def reset(self):
+        """Back to HOME in the start area with nothing on board."""
+        uncapper_pos = self.last_uncapper_pos
+        self.clear()
+        self.last_uncapper_pos = uncapper_pos
         sl = self.slave
         sl.reset_drive()
         for role, sid in C.SERVO_IDS.items():
@@ -109,74 +118,51 @@ class Simulation:
         sl.grip_active, sl.grip_state, sl.pending = False, 0, None
         sl.release_block()
         sl.grip_stop_pos = -32768
-        for it in self.items:
-            it.capped = bool(it.spec.get("capped"))
-            it.lidded = bool(it.spec.get("lidded"))
-            it.state = "parked" if it.pooled else "free"
-            self._collide(it, True)
-            for g in it.geoms:
-                self.m.geom_rgba[g] = it.rgba[g]
-        self.d.qpos[self.j["ryaw"][0]] = self.start[2]
-        self._scatter()
-        for i, it in enumerate(it for it in self.items if it.pooled):
-            self._park(it, i)
+        self._to_start()
         self._set_arm()
-        mujoco.mj_forward(self.m, self.d)
-        self.game.reset()
-        self.say("new match: items dropped, countdown follows")
 
     def retry(self):
         """Rule 4-6-1: robot back to its start area, the clock keeps running. A held item is dropped where it is."""
         if self.held:
             self._release(force_free=True)
+        self._to_start()
+        self.say("RETRY: robot back in its start area")
+
+    def _to_start(self):
         for n in ("rx", "ry", "ryaw"):
             self.d.qpos[self.j[n][0]] = self.start[2] if n == "ryaw" else 0
             self.d.qvel[self.j[n][1]] = 0
-        self.say("RETRY: robot back in its start area")
+        if not self.active:
+            self.d.qpos[self.j["rx"][0]] = self.away
 
-    def _scatter(self):
-        placed = []
-        frame = C.DROP_FRAME / 2 - 0.05
-        for it in self.items:
-            if it.pooled:
-                continue
-            r = it.spec["size"][0] if it.spec["shape"] == "cylinder" else max(it.spec["size"][:2])
-            for _ in range(400):
-                x, y = self.rng.uniform(-frame, frame), self.rng.uniform(-frame, frame)
-                if all((x - px) ** 2 + (y - py) ** 2 > (r + pr + 0.01) ** 2 for px, py, pr in placed):
-                    break
-            q = quat_axis((0, 0, 1), self.rng.uniform(0, 2 * math.pi))
-            s = it.spec["size"]
-            if it.spec["shape"] == "cylinder":
-                upright = self.rng.random() < {"bottle_500": 0.5, "bottle_2000": 0.6, "cup": 0.7}.get(it.kind, 0.5)
-                if upright:
-                    z = s[1] + 0.02
-                else:
-                    q = quat_mul(q, quat_axis((1, 0, 0), math.pi / 2))
-                    z = s[0] + 0.01
-                    r = max(r, s[1])
-            else:
-                z = s[2] + 0.005
-            placed.append((x, y, r))
-            a = it.qadr
-            self.d.qpos[a:a + 3] = (x, y, z)
-            self.d.qpos[a + 3:a + 7] = q
-            self.d.qvel[it.dadr:it.dadr + 6] = 0
+    def new_player(self):
+        """Someone (else) drives it from now on: forget what the last controller script set up."""
+        self.slave = RobotSlave()
 
-    def _park(self, it, i):
-        it.state = "parked"
-        self._collide(it, True)
-        a = it.qadr
-        self.d.qpos[a:a + 3] = (12 + 0.2 * i, 12, -C.FIELD_RAISE + 0.02)
-        self.d.qpos[a + 3:a + 7] = (1, 0, 0, 0)
-        self.d.qvel[it.dadr:it.dadr + 6] = 0
-
-    def _collide(self, it, on):
-        for g in it.geoms:
-            ct, ca = it.contype[g] if on else (0, 0)
-            self.m.geom_contype[g], self.m.geom_conaffinity[g] = ct, ca
+    def spawn(self, on):
+        """Put it in its start area, or take it off the field; what it carried stays behind."""
+        for it in [self.held, self.in_uncapper, *self.basket]:
+            if it is not None:
+                it.state = "free"
+                self.sim.collide(it, True)
+        self.active = on
+        set_collisions(self.m, self.contype, on)
+        self.reset()
 
     # ---------------- per step ----------------
+    def step(self, now):
+        """One robot_slave loop(), and what the gripper and uncapper did in it."""
+        self.candidate = self._find_candidate()
+        contact = kin.steps_for_gap(self.candidate.spec["grip"]) if self.candidate else None
+        self.slave.step(now, C.SLAVE_PERIOD, self.raw_yaw(), contact)
+        for ev in self.slave.events:
+            if ev[0] == "gripped" and self.candidate is not None and self.held is None:
+                self._attach(self.candidate)
+        self.slave.events.clear()
+        if self.held is not None and self.slave.grip_block is None:
+            self._release()
+        self._check_uncap(C.SLAVE_PERIOD)
+
     def raw_yaw(self):
         """navX yaw (deg, clockwise positive) from the chassis hinge."""
         deg = -math.degrees(self.d.qpos[self.j["ryaw"][0]])
@@ -199,7 +185,6 @@ class Simulation:
         inertia = 0.6
         tmax = fmax * C.WHEEL_RADIUS_FROM_CENTRE
         tq = inertia / C.DRIVE_TAU * (ccw - self.d.qvel[self.j["ryaw"][1]])
-        self.d.qfrc_applied[:] = 0
         self.d.qfrc_applied[self.j["rx"][1]] = f[0]
         self.d.qfrc_applied[self.j["ry"][1]] = f[1]
         self.d.qfrc_applied[self.j["ryaw"][1]] = max(-tmax, min(tmax, tq))
@@ -295,12 +280,14 @@ class Simulation:
         if self.basket and self._over_basket(gp):
             return self._basket_item_near(gp)
         best, bestd = None, 1e9
-        for it in self.items:
-            if it.state != "free" or it.spec["grip"] > gap + 0.002 or self.game.where(it)[0] != "field":
+        for it in self.sim.items:
+            if it.state != "free" or it.spec["grip"] > gap + 0.002 or self.sim.game.where(it)[0] != "field":
                 continue
             p = self.d.xpos[it.bid]
             dist = float(np.linalg.norm(p - gp))
-            if dist < 0.8 * it.rbound + C.GRIP_REACH and dist < bestd:
+            below = gp[2] - p[2]      # small, flat items sit well under the jaw centre: judged sideways and down apart
+            if (self._horizontal(p, gp) < 0.8 * it.rbound + C.GRIP_REACH and -C.GRIP_REACH < below < C.GRIP_REACH_DOWN
+                    and dist < bestd):
                 best, bestd = it, dist
         return best
 
@@ -315,8 +302,8 @@ class Simulation:
             _, gq = self._grip_frame()
             iq = self.d.qpos[it.qadr + 3:it.qadr + 7].copy()
             it.rel_quat = quat_mul(quat_conj(gq), iq)
-        it.state = "held"
-        self._collide(it, False)
+        it.state, it.last_team = "held", self.team
+        self.sim.collide(it, False)
         self.held = it
         if not from_uncapper:
             self.uncap_dwell = self.uncap_turned = 0.0
@@ -341,7 +328,7 @@ class Simulation:
             self.say(f"into the basket: {it.label}  ({len(self.basket)} in basket)")
             return
         it.state = "free"
-        self._collide(it, True)
+        self.sim.collide(it, True)
         self.d.qvel[it.dadr:it.dadr + 6] = 0
         self.say(f"released: {it.label}")
 
@@ -367,49 +354,172 @@ class Simulation:
             it.capped = False
             self.m.geom_rgba[it.cap_geom][3] = 0
             self.m.geom_contype[it.cap_geom] = self.m.geom_conaffinity[it.cap_geom] = 0
-            cap = next((c for c in self.items if c.pooled and c.state == "parked"), None)
+            cap = next((c for c in self.sim.items if c.pooled and c.state == "parked"), None)
             if cap is not None:
                 cap.state = "basket"
                 cap.slot = self._free_slot_near(self.d.site_xpos[self.basket_sid])
-                self._collide(cap, False)
+                self.sim.collide(cap, False)
                 self.basket.append(cap)
             self.say("uncapped: cap dropped into the basket")
 
+
+class Simulation:
+    def __init__(self, seed=None, teams=None, lobby=False):
+        """teams: a robot for each (default: just MY_TEAM). lobby: wait for start_match() instead of starting right away,
+        and only the robots spawn()ed are on the field."""
+        teams = teams or [C.MY_TEAM]
+        self.m = mujoco.MjModel.from_xml_string(world.build_xml(teams))
+        self.d = mujoco.MjData(self.m)
+        self.look = OperatorLook(self.m)
+        self.items = [Item(self.m, n, k) for n, k in world.item_specs()]
+        self.bins = world.bins()
+        self.time = 0.0
+        self.messages = []           # (time, text, team) shown on screen for a few seconds; team None = to everyone
+        self.robots = [Robot(self, team, i) for i, team in enumerate(teams)]
+        self.robot = {r.team: r for r in self.robots}
+        self.game = Game(self)
+        self.next_slave = 0.0
+        self.next_telem = 0.0
+        self.closing, self.bumped = {}, {}   # robot pair -> closing speed (m/s) a tick ago, when they last hit hard
+        self.rng = random.Random(seed)
+        if lobby:
+            for r in self.robots:
+                r.active = False
+                set_collisions(self.m, r.contype, False)
+        self.reset_match(lobby)
+
+    @property
+    def active(self):
+        return [r for r in self.robots if r.active]
+
+    # ---------------- match control ----------------
+    def say(self, text, team=None):
+        self.messages.append((self.time, text, team))
+        print(f"[sim] {team + ': ' if team and len(self.robots) > 1 else ''}{text}")
+
+    def reset_match(self, lobby=False):
+        mujoco.mj_resetData(self.m, self.d)
+        for it in self.items:
+            it.capped = bool(it.spec.get("capped"))
+            it.lidded = bool(it.spec.get("lidded"))
+            it.state = "parked" if it.pooled else "free"
+            it.last_team = None
+            self.collide(it, True)
+            for g in it.geoms:
+                self.m.geom_rgba[g] = it.rgba[g]
+        self._scatter()
+        for i, it in enumerate(it for it in self.items if it.pooled):
+            self._park(it, i)
+        for r in self.robots:
+            r.reset()
+        mujoco.mj_forward(self.m, self.d)
+        self.game.reset(lobby)
+        self.say("lobby: drive around until the host starts the match" if lobby else
+                 "new match: items dropped, countdown follows")
+
+    def _scatter(self):
+        placed = []
+        frame = C.DROP_FRAME / 2 - 0.05
+        for it in self.items:
+            if it.pooled:
+                continue
+            r = it.spec["size"][0] if it.spec["shape"] == "cylinder" else max(it.spec["size"][:2])
+            for _ in range(400):
+                x, y = self.rng.uniform(-frame, frame), self.rng.uniform(-frame, frame)
+                if all((x - px) ** 2 + (y - py) ** 2 > (r + pr + 0.01) ** 2 for px, py, pr in placed):
+                    break
+            q = quat_axis((0, 0, 1), self.rng.uniform(0, 2 * math.pi))
+            s = it.spec["size"]
+            if it.spec["shape"] == "cylinder":
+                upright = self.rng.random() < {"bottle_500": 0.5, "bottle_2000": 0.6, "cup": 0.7}.get(it.kind, 0.5)
+                if upright:
+                    z = s[1] + 0.02
+                else:
+                    q = quat_mul(q, quat_axis((1, 0, 0), math.pi / 2))
+                    z = s[0] + 0.01
+                    r = max(r, s[1])
+            else:
+                z = s[2] + 0.005
+            placed.append((x, y, r))
+            a = it.qadr
+            self.d.qpos[a:a + 3] = (x, y, z)
+            self.d.qpos[a + 3:a + 7] = q
+            self.d.qvel[it.dadr:it.dadr + 6] = 0
+
+    def _park(self, it, i):
+        it.state = "parked"
+        self.collide(it, True)
+        a = it.qadr
+        self.d.qpos[a:a + 3] = (12 + 0.2 * i, 12, -C.FIELD_RAISE + 0.02)
+        self.d.qpos[a + 3:a + 7] = (1, 0, 0, 0)
+        self.d.qvel[it.dadr:it.dadr + 6] = 0
+
+    def collide(self, it, on):
+        set_collisions(self.m, it.contype, on)
+
+    def _watch_bumps(self):
+        """Tell two robots' players when they hit each other hard (no penalty: what counts as a foul is up to them)."""
+        robots = self.active
+        for i, a in enumerate(robots):
+            for b in robots[i + 1:]:
+                ab = self.d.xpos[b.bid][:2] - self.d.xpos[a.bid][:2]
+                dist = float(np.hypot(*ab))
+                if not 0 < dist < 1.5 * max(C.CHASSIS):
+                    continue
+                va, vb = (np.array([self.d.qvel[r.j["rx"][1]], self.d.qvel[r.j["ry"][1]]]) for r in (a, b))
+                closing = float((va - vb) @ ab) / dist
+                pair = (a.team, b.team)
+                before, self.closing[pair] = self.closing.get(pair, 0.0), closing
+                c = self.d.contact.geom
+                touching = len(c) and bool((((c[:, 0] == a.chassis) & (c[:, 1] == b.chassis))
+                                            | ((c[:, 0] == b.chassis) & (c[:, 1] == a.chassis))).any())
+                if touching and max(before, closing) > C.BUMP_SPEED and self.time - self.bumped.get(pair, -9) > 2:
+                    self.bumped[pair] = self.time
+                    for r, other in ((a, b), (b, a)):
+                        self.say(f"hard hit with {other.team} ({max(before, closing):.1f} m/s)", r.team)
+
     # ---------------- main advance ----------------
     def advance(self, frame_dt, paused=False):
-        """Run physics for frame_dt seconds of sim time. Returns telemetry frames to send."""
-        out = []
+        """Run physics for frame_dt seconds of sim time. Returns the telemetry frames to send, per team."""
+        out = {r.team: [] for r in self.robots}
         if paused:
             return out
         n = max(1, round(frame_dt / C.PHYSICS_DT))
         for _ in range(n):
+            robots = self.active
             if self.time >= self.next_slave:
                 self.next_slave += C.SLAVE_PERIOD
-                self.candidate = self._find_candidate()
-                contact = kin.steps_for_gap(self.candidate.spec["grip"]) if self.candidate else None
-                self.slave.step(self.time, C.SLAVE_PERIOD, self.raw_yaw(), contact)
-                for ev in self.slave.events:
-                    if ev[0] == "gripped" and self.candidate is not None and self.held is None:
-                        self._attach(self.candidate)
-                self.slave.events.clear()
-                if self.held is not None and self.slave.grip_block is None:
-                    self._release()
-                self._check_uncap(C.SLAVE_PERIOD)
-                self.game.update(self.time, self.slave)
+                for r in robots:
+                    r.step(self.time)
+                self.game.update(self.time)
+                if len(robots) > 1:
+                    self._watch_bumps()
             if self.time >= self.next_telem:
                 self.next_telem += C.TELEM_PERIOD
-                out.append(self.slave.telemetry(self.time))
-            self._apply_drive()
-            self._set_arm()
+                for r in self.robots:
+                    out[r.team].append(r.slave.telemetry(self.time))
+            self.d.qfrc_applied[:] = 0
+            for r in robots:
+                r._apply_drive()
+                r._set_arm()
             mujoco.mj_step(self.m, self.d)
-            self._place_kinematic()
+            for r in robots:
+                r._place_kinematic()
             self.time += C.PHYSICS_DT
-        self._aim_operator()
+        self.look.aim(self.d, self.robots[0].bid)
         return out
 
-    def _aim_operator(self):
-        """The operator camera turns to follow the robot (aimed a little towards the field centre), like eyes."""
-        r = self.d.xpos[self.robot_bid]
+
+class OperatorLook:
+    """The operator camera turns to follow the robot (aimed a little towards the field centre), like eyes."""
+
+    def __init__(self, m):
+        self.mocap = m.body_mocapid[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "look")]
+
+    def aim(self, d, robot_bid):
+        r = d.xpos[robot_bid]
         goal = np.array([r[0] * (1 - C.OPERATOR_LEAD), r[1] * (1 - C.OPERATOR_LEAD), 0.1])
-        cur = self.d.mocap_pos[self.look_mocap]
+        if max(abs(r[0]), abs(r[1])) > C.FIELD:    # not on the field (waiting to spawn): look at the middle
+            goal = np.array([0.0, 0.0, 0.1])
+        cur = d.mocap_pos[self.mocap]
         cur += (goal - cur) * 0.15     # smoothed, so the view does not jerk

@@ -43,6 +43,8 @@ void OnDataReceive(const esp_now_recv_info_t *recv_info, const uint8_t *incoming
 void driveTrain_setSpeed(int imuFail = 0, float headingCorrection=0);
 void stopAll();
 float pidStraighten();
+bool imuYawPlausible(float yaw);
+float wrapDegrees(float d);
 
 bool setupCan();
 
@@ -65,8 +67,10 @@ void armReceive(const proto::ArmTargetHead &h, const uint8_t *servos);
 void armReceiveConfig(const uint8_t *ids, const proto::ArmLimit *lims, uint8_t count, const proto::ArmConfigTail &tail);
 void armApply();
 void armApplyConfig();
+void armCaptureStart();
 void armTorqueOn();
 void armFreeze(uint8_t mask);
+void armManualLinkCheck();
 void gripBegin(uint8_t idx, int16_t goal, int16_t speed, uint8_t acc);
 void gripPoll();
 void gripHoldAt(int16_t pos);
@@ -74,6 +78,17 @@ void gripSetTorque(uint8_t idx, uint16_t torque);
 void armCheckServo(uint8_t idx);
 void armCheckAll();
 void armHealthCheck();
+void armWatchStart(uint8_t idx, int16_t goal);
+void armWatchPoll();
+void armTorqueOnServo(uint8_t idx);
+void armSpin(uint8_t idx, int16_t speed, uint8_t acc);
+void armSpinStop(uint8_t idx);
+void armSpinPoll();
+void armSetMode(uint8_t idx, uint8_t mode);
+void capStart(const proto::UncapParams &c);
+void capPoll();
+void capFinish(uint8_t result);
+uint8_t gripIdxFor(const bool *use);
 void armDebugPrint();
 void armDebugPoll();
 int16_t armFromSignMag(uint16_t raw);
@@ -187,6 +202,7 @@ uint8_t armStopMask = 0;                                     // bit i = armIds[i
 bool armPendingGrip = false;                                 // ARM_GRIP: close-until-grip after the move
 long armPendingN = 0;
 bool armPendingUse[ARM_MAX];
+bool armPendingRel[ARM_MAX];                                 // pos is an amount added to where it is now
 int16_t armPendingPos[ARM_MAX];
 int16_t armPendingSpeed[ARM_MAX];
 uint8_t armPendingAcc[ARM_MAX];
@@ -204,7 +220,8 @@ bool armCfgSeen = false;
 
 // --- gripper: close until it grips (ARM_GRIP target). Settings come with the arm config (ArmConfigTail). --- //
 // gripBegin() starts it after the move is sent; gripPoll() reads the gripper's position + load (registers 56-61)
-// every GRIP_READ_MS. |load| >= gripLoad for gripLoadMs = gripped: its torque limit (register 48) is set to the
+// every GRIP_READ_MS. |load| >= gripLoad for gripLoadMs while the jaws move less than stallSteps = gripped (the load
+// alone is also high while they close on nothing): its torque limit (register 48) is set to the
 // average |load| over that time (capped at gripHoldMax) and the goal stays at fully closed, so it keeps squeezing
 // with the force it gripped with: shaken open, it pushes back with the same force; it never backs off.
 // The next move of the gripper puts the torque limit back to GRIP_FULL_TORQUE first.
@@ -224,6 +241,8 @@ int16_t gripGoal = 0, gripSpeed = 0;
 uint8_t gripAcc = 0;
 unsigned long gripStart = 0, gripLastRead = 0, gripHighSince = 0;
 bool gripHigh = false;
+int16_t gripHighPos = 0;              // where the jaws were when gripHighSince started
+bool gripSqueezeHard = false;         // ARM_SQUEEZE came before the grip was done: full torque once it is
 long gripHighSum = 0;                 // |load| readings since it went high, for the hold torque
 uint16_t gripHighCount = 0;
 uint8_t gripState = proto::GRIP_IDLE;
@@ -237,6 +256,63 @@ const uint32_t SERVO_RX_TIMEOUT_MS = 20;      // the library default, restored a
 int16_t gripLastLoad = 0;
 int16_t gripStopPos = proto::GRIP_POS_UNKNOWN;   // where the last grip ended (telemetry gripPos)
 
+// --- stall watch: each servo given a goal is read in turn until it gets there. No stallSteps closer for stallMs:
+// high load = torque cut (armStalled, limp until its next pose), low load = only reported (armShort). --- //
+int16_t stallLoad = 700;                 // fallbacks until the config arrives
+uint16_t stallMs = 500;                  // 0 = watch off
+int16_t stallSteps = 30;
+const int16_t ARM_GOAL_DONE_STEPS = 20;  // this close to the goal = arrived
+const unsigned long ARM_WATCH_READ_MS = 15;   // one servo read per this, round robin over the watched servos
+bool armWatching[ARM_MAX];
+int16_t armWatchGoal[ARM_MAX];
+int16_t armWatchBest[ARM_MAX];           // closest it has got (steps from the goal), -1 = not read yet
+unsigned long armWatchProgressAt[ARM_MAX];
+uint8_t armStalled = 0;                  // bit i = armIds[i] torque cut by the stall watch
+uint8_t armShort = 0;                    // bit i = armIds[i] stopped short with low load
+
+// --- velocity mode (ARM_SPIN / ARM_SPIN_STOP) --- //
+enum SpinState : uint8_t { SPIN_OFF = 0, SPIN_ON = 1, SPIN_STOPPING = 2 };
+uint8_t armSpinState[ARM_MAX];
+unsigned long armSpinStopAt[ARM_MAX];
+const uint8_t SPIN_STOP_ACC = 250;           // braking
+const unsigned long SPIN_STOP_SETTLE_MS = 300;   // after speed 0, before reading where it stopped
+bool armPendingSpin = false, armPendingSpinStop = false;
+bool armPendingSqueeze = false;   // ARM_SQUEEZE: full torque on the gripper, goal unchanged
+
+// --- manual mode (ARM_MANUAL): the goal is the end of the joint's range, the PC sends a stop when the stick is let
+// go. No packets for MANUAL_LINK_LOST_MS = that stop can't come, so the robot freezes those servos itself. --- //
+const unsigned long MANUAL_LINK_LOST_MS = 300;
+const unsigned long MANUAL_FREEZE_RETRY_MS = 100;   // a servo that didn't answer the freeze is tried again
+bool armPendingManual = false;
+uint8_t armManualMask = 0;                // bit i = armIds[i] is on its way to a manual goal
+
+// --- start-relative servos (ArmConfigTail.startRelMask): positions are steps from where the servo was at the PC
+// script's start. Read again whenever startToken changes. --- //
+uint8_t armStartRelMask = 0;
+uint16_t armStartToken = 0;
+uint8_t armStartKnown = 0;                // bit i = armStartPos[i] has been read for this token
+int16_t armStartPos[ARM_MAX];
+bool armStartCapturePending = false;
+const unsigned long ARM_START_RETRY_MS = 500;
+
+// --- uncap (ARM_UNCAP): the robot unscrews the cap on its own, see proto::UncapParams --- //
+enum CapPhase : uint8_t { CAP_OFF = 0, CAP_SPIN = 1, CAP_RELEASE = 2, CAP_PUSH = 3, CAP_LIFT = 4 };
+CapPhase capPhase = CAP_OFF;
+proto::UncapParams cap;                  // settings of the uncap in progress
+proto::UncapParams capPendingParams;
+bool capPending = false;
+uint8_t capState = proto::CAP_IDLE;      // Telem.capState
+uint8_t capTries = 0;
+bool capLidOff = false;
+bool capProbing = false;
+int16_t capProbeFrom = 0, capLidOffAt = 0, capWristGoal = 0, capLastU = 0;
+bool capHaveU = false;
+long capTurned = 0;                      // uncapper steps this phase, unwrapped across the 0/4095 wrap
+unsigned long capStartMs = 0, capPhaseMs = 0, capNextProbeMs = 0, capProbeMs = 0, capHighSince = 0,
+              capStallSince = 0, capLastRead = 0;
+const unsigned long CAP_READ_MS = 15;
+const unsigned long CAP_WRIST_MOVE_MS = 3000;   // push down / lift: give up waiting after this
+
 // --- debug switches (set to false to quieten the serial monitor) --- //
 const bool DEBUG_ARM = true;            // DBG counters each second, every config / target received, per-servo values
 const bool DEBUG_ARM_POLL = false;      // every ARM_POLL_MS read each arm servo's live state (one read per servo:
@@ -244,6 +320,24 @@ const bool DEBUG_ARM_POLL = false;      // every ARM_POLL_MS read each arm servo
 const unsigned long ARM_POLL_MS = 2000;
 const bool PRINT_IMU = false;           // the "rawYaw: .." line, ~50 per second
 const bool PRINT_HEARTBEAT = false;     // "heartbeat from node X", one per ODrive heartbeat
+
+// --- Motor power watch: what each ODrive's spinout check (electrical vs mechanical power) and current-limit check
+// see. Every MOTOR_POWER_POLL_MS each ODrive is asked (RTR) for Get_Powers and Get_Iq, one ODrive per
+// MOTOR_POWER_POLL_MS / 4 so the TX queue never gets a burst. Replies are also decoded if the ODrives send them
+// cyclically (axis0.config.can.powers_msg_rate_ms / iq_msg_rate_ms). The peaks since the last TELEM go to the PC in
+// a MOTOR_PWR record. 0 = don't ask. --- //
+const uint16_t MOTOR_POWER_POLL_MS = 20;
+struct MotorPowerWindow {
+    float elecMax, mechAtElecMax, mechMin, elecAtMechMin, iqMax, iqSetAtIqMax;
+    uint8_t powerReplies, iqReplies;
+};
+MotorPowerWindow motorPower[4] = {};
+float lastVelCmd[4] = {0, 0, 0, 0};   // as sent with setVelocity (TR / BR are sent negated)
+unsigned long lastPowerPollMs = 0;
+uint8_t powerPollNext = 0;
+void motorPowerPoll();
+void motorPowerReply(const CanMsg& msg);
+void addMotorPowers(proto::Writer& w);
 
 // debug: what arrived from the PC (printed from loop(), once a second)
 uint32_t dbgRxCount = 0, dbgCfgCount = 0, dbgParseErr = 0, dbgArmRx = 0;
@@ -260,6 +354,18 @@ uint8_t imuLastErr = 0;                  // last non-zero code (sent in telemetr
 uint8_t imuFailStreak = 0;
 uint32_t imuErrCount[7] = {0, 0, 0, 0, 0, 0, 0};   // per code (6 = short read), printed once a second when non-zero
 uint32_t imuRecoveries = 0;
+
+// Bad reads that still pass I2C (the yaw leaps tens of degrees for a sample or two, then comes back): a yaw that moved
+// faster than IMU_MAX_RATE_DPS since the last good read is ignored, unless IMU_CONFIRM_READS reads in a row agree
+// (a real turn while the IMU wasn't answering). Short gaps (failed or ignored reads) keep field-oriented drive and
+// heading hold on the last good yaw for up to IMU_HOLD_MS; longer than that = robot-oriented until it answers.
+const float IMU_MAX_RATE_DPS = 720;      // the robot turns ~300 deg/s flat out
+const uint8_t IMU_CONFIRM_READS = 3;
+const unsigned long IMU_HOLD_MS = 250;
+unsigned long imuLastGoodMs = 0;         // 0 = no good read yet
+float imuCandidateYaw = 0;               // the last ignored yaw, for the confirm count
+uint8_t imuConfirmCount = 0;
+uint32_t imuRejected = 0;                // ignored reads since the last print
 
 
 void setup() {
@@ -441,6 +547,7 @@ void setup() {
 void loop() {
 
     pumpEvents(can_intf); // This is required on some platforms to handle incoming feedback CAN messages. This has been found to reduce the number of dropped messages, however it can be removed for applications requiring loop times over 100Hz.
+    motorPowerPoll();
 
     // decode everything the ESP-NOW callback queued (cheap, so it runs every pass, not just every 20 ms)
     RxPacket rx;
@@ -468,8 +575,11 @@ void loop() {
         cmdRot = 0;
     }
 
-    if (!processIMU()) {
-        driveTrain_setSpeed(1); // if IMU messes up we gonna just do robot oriented drive
+    bool imuRead = processIMU();
+    bool imuUsable = imuRead || (imuLastGoodMs != 0 && millis() - imuLastGoodMs < IMU_HOLD_MS);
+    if (!imuUsable) {
+        headingCorrection = 0;
+        driveTrain_setSpeed(1); // no yaw for a while: robot oriented drive until the IMU answers again
     } else {
         if (!imuZeroed || (zeroYawCmd && !lastZeroYawCmd)) {
             zeroOffset = rawYaw;
@@ -490,9 +600,14 @@ void loop() {
     imuDebugPrint();
 
     armApplyConfig();   // a new / changed arm config: IDs, angle limits
+    armCaptureStart();  // a new PC script start: read the start-relative servos
     armApply();         // send a new arm target, if one arrived
+    armManualLinkCheck();   // manual mode: PC gone quiet, freeze what it was moving
     gripPoll();         // close-until-grip in progress: read the gripper load
     armHealthCheck();   // one arm servo presence check every ARM_CHECK_PERIOD_MS
+    armWatchPoll();     // stall watch on servos still on their way to a goal
+    armSpinPoll();      // finish stopping a spin: hold where it stopped, position mode
+    capPoll();          // uncap in progress
     if (DEBUG_ARM_POLL) armDebugPoll();
 
     sendTelemetry();
@@ -524,10 +639,18 @@ void sendTelemetry() {
     t.canBusErr = canStatus.bus_error_count;
     t.gripState = gripState;
     t.gripLoad = gripLastLoad;
-    t.gripPos = gripStopPos;
+    bool gripFromStart = gripIdx < armCount && (armStartRelMask & armStartKnown & (1 << gripIdx));
+    t.gripPos = (gripStopPos == proto::GRIP_POS_UNKNOWN || !gripFromStart) ? gripStopPos
+                : (int16_t)(gripStopPos - armStartPos[gripIdx]);
     t.uptimeMs = millis();
     t.resetReason = (uint8_t)esp_reset_reason();
     t.armMissing = armMissing & (uint8_t)((1u << armCount) - 1);
+    t.armStalled = armStalled;
+    t.armShort = armShort;
+    t.armMoving = 0;
+    for (uint8_t i = 0; i < armCount; i++) if (armWatching[i]) t.armMoving |= 1 << i;
+    t.capState = capState;
+    t.capTries = capTries;
     t.odrvSilent = 0;
     for (int i = 0; i < 4; i++) {
         if (millis() - odrv_user_data[i].last_heartbeat_ms > 1000) t.odrvSilent |= 1 << i;
@@ -536,6 +659,7 @@ void sendTelemetry() {
     proto::Writer w;
     w.start(txSeq++);
     w.add(proto::TELEM, &t, sizeof(t));
+    addMotorPowers(w);
     esp_err_t result = esp_now_send(masterAddress, w.buf, w.len);
     if (result != ESP_OK && result != ESP_ERR_ESPNOW_NO_MEM) {   // NO_MEM: the next one replaces it anyway
         Serial.print("Send error: ");
@@ -566,7 +690,12 @@ void handlePacket(const uint8_t *pkt, size_t len) {
             if (n < sizeof(proto::ArmTargetHead)) { dbgParseErr++; return; }
             proto::ArmTargetHead h;
             memcpy(&h, p, sizeof(h));
-            if (h.count > ARM_MAX || n != sizeof(h) + h.count * sizeof(proto::ArmServo)) { dbgParseErr++; return; }
+            if (h.flags & proto::ARM_UNCAP) {
+                if (n != sizeof(h) + sizeof(proto::UncapParams)) { dbgParseErr++; return; }
+            } else if (h.count > ARM_MAX || n != sizeof(h) + h.count * sizeof(proto::ArmServo)) {
+                dbgParseErr++;
+                return;
+            }
             armReceive(h, p + sizeof(h));
             break;
         }
@@ -615,10 +744,14 @@ void driveTrain_setSpeed(int imuFail, float headingCorrection) {
     float BLVel = transVel * cos(driveAngle) - cmdRot - headingCorrection;
     float BRVel = transVel * sin(driveAngle) + cmdRot + headingCorrection;
 
-    TRodrv1.setVelocity(-TRVel);
-    TLodrv2.setVelocity(TLVel);
-    BLodrv3.setVelocity(BLVel);
-    BRodrv4.setVelocity(-BRVel);
+    lastVelCmd[0] = -TRVel;
+    lastVelCmd[1] = TLVel;
+    lastVelCmd[2] = BLVel;
+    lastVelCmd[3] = -BRVel;
+    TRodrv1.setVelocity(lastVelCmd[0]);
+    TLodrv2.setVelocity(lastVelCmd[1]);
+    BLodrv3.setVelocity(lastVelCmd[2]);
+    BRodrv4.setVelocity(lastVelCmd[3]);
 };
 
 // --- ESPNOW specific functions --- //
@@ -654,6 +787,7 @@ bool setupCan() {
         TWAI_MODE_NORMAL
     );
     g_config.rx_queue_len = 128; // default is 5, which overflows with 4 ODrives sending feedback + heartbeats
+    g_config.tx_queue_len = 32;  // default is 5: the 4 velocity commands + the power / Iq requests
 
     twai_timing_config_t t_config;
     switch (CAN_BAUDRATE) {
@@ -697,9 +831,63 @@ void onCanMessage(const CanMsg& msg) {
     if ((msg.id & 0x1F) == 0x01) { // heartbeat cmd id; node id is the upper bits
         if (PRINT_HEARTBEAT) Serial.printf("heartbeat from node %lu\n", (unsigned long)(msg.id >> 5));
     }
+    motorPowerReply(msg);
     for (auto odrive: odrives) {
         onReceive(msg, *odrive);
     }
+}
+
+// Get_Powers / Get_Iq from odrv node 1..4 (TRodrv1..BRodrv4): fold into that ODrive's window.
+void motorPowerReply(const CanMsg& msg) {
+    uint8_t cmd = msg.id & 0x1F;
+    uint32_t node = msg.id >> 5;
+    if (node < 1 || node > 4 || msg.len < 8 || (cmd != Get_Powers_msg_t::cmd_id && cmd != Get_Iq_msg_t::cmd_id)) return;
+    MotorPowerWindow& w = motorPower[node - 1];
+    float a, b;
+    memcpy(&a, msg.buffer, 4);
+    memcpy(&b, msg.buffer + 4, 4);
+    if (cmd == Get_Powers_msg_t::cmd_id) {   // a = electrical, b = mechanical [W]
+        if (w.powerReplies == 0 || a > w.elecMax) { w.elecMax = a; w.mechAtElecMax = b; }
+        if (w.powerReplies == 0 || b < w.mechMin) { w.mechMin = b; w.elecAtMechMin = a; }
+        if (w.powerReplies < 255) w.powerReplies++;
+    } else {                                 // a = Iq setpoint, b = Iq measured [A]
+        if (w.iqReplies == 0 || fabsf(b) > fabsf(w.iqMax)) { w.iqMax = b; w.iqSetAtIqMax = a; }
+        if (w.iqReplies < 255) w.iqReplies++;
+    }
+}
+
+// One ODrive per call, in turn: RTR for Get_Powers and Get_Iq (they answer with the same ID and the data).
+void motorPowerPoll() {
+    if (MOTOR_POWER_POLL_MS == 0 || millis() - lastPowerPollMs < MOTOR_POWER_POLL_MS / 4) return;
+    lastPowerPollMs = millis();
+    uint32_t node = powerPollNext + 1;
+    powerPollNext = (powerPollNext + 1) % 4;
+    sendMsg(can_intf, (node << 5) | Get_Powers_msg_t::cmd_id, 0, nullptr);
+    sendMsg(can_intf, (node << 5) | Get_Iq_msg_t::cmd_id, 0, nullptr);
+}
+
+int16_t clampI16(float v) {
+    return (int16_t)constrain(lroundf(v), -32767L, 32767L);
+}
+
+// MOTOR_PWR record with the peaks since the last call, then start new windows.
+void addMotorPowers(proto::Writer& w) {
+    proto::MotorPowers mp;
+    for (int i = 0; i < 4; i++) {
+        const MotorPowerWindow& m = motorPower[i];
+        proto::MotorPower& o = mp.m[i];
+        o.elecMax = m.powerReplies ? clampI16(m.elecMax) : 0;
+        o.mechAtElecMax = m.powerReplies ? clampI16(m.mechAtElecMax) : 0;
+        o.mechMin = m.powerReplies ? clampI16(m.mechMin) : 0;
+        o.elecAtMechMin = m.powerReplies ? clampI16(m.elecAtMechMin) : 0;
+        o.iqMax = m.iqReplies ? clampI16(m.iqMax * 100) : 0;
+        o.iqSetAtIqMax = m.iqReplies ? clampI16(m.iqSetAtIqMax * 100) : 0;
+        o.velCmd = clampI16(lastVelCmd[i] * 100);
+        o.powerReplies = m.powerReplies;
+        o.iqReplies = m.iqReplies;
+        motorPower[i] = MotorPowerWindow{};
+    }
+    w.add(proto::MOTOR_PWR, &mp, sizeof(mp));
 }
 
 bool receiveHeartbeats() {
@@ -830,14 +1018,16 @@ void imuDebugPrint() {
     static unsigned long last = 0;
     if (millis() - last < 1000) return;
     last = millis();
-    uint32_t total = 0;
+    uint32_t total = imuRejected;
     for (int i = 0; i < 7; i++) total += imuErrCount[i];
     if (total == 0) return;
-    Serial.printf("IMU I2C errors last 1s: nack(4)=%lu timeout(5)=%lu addr(2)=%lu bus(1/3)=%lu short-read(6)=%lu  bus recoveries so far=%lu\n",
+    Serial.printf("IMU I2C errors last 1s: nack(4)=%lu timeout(5)=%lu addr(2)=%lu bus(1/3)=%lu short-read(6)=%lu "
+                  "yaw-jump-ignored=%lu  bus recoveries so far=%lu\n",
                   (unsigned long)imuErrCount[4], (unsigned long)imuErrCount[5], (unsigned long)imuErrCount[2],
                   (unsigned long)(imuErrCount[1] + imuErrCount[3]), (unsigned long)imuErrCount[6],
-                  (unsigned long)imuRecoveries);
+                  (unsigned long)imuRejected, (unsigned long)imuRecoveries);
     for (int i = 0; i < 7; i++) imuErrCount[i] = 0;
+    imuRejected = 0;
 }
 
 bool processIMU() {
@@ -871,7 +1061,13 @@ bool processIMU() {
     imuLastErr = 0;
 
     // Decode received imuData to floating-point orientation values
-    rawYaw     = IMURegisters::decodeProtocolSignedHundredthsFloat((char *)&imuData[0]);
+    float yaw = IMURegisters::decodeProtocolSignedHundredthsFloat((char *)&imuData[0]);
+    if (!imuYawPlausible(yaw)) {
+        imuRejected++;
+        return false;
+    }
+    imuLastGoodMs = millis();
+    rawYaw     = yaw;
     pitch   = IMURegisters::decodeProtocolSignedHundredthsFloat((char *)&imuData[2]);
     roll    = IMURegisters::decodeProtocolSignedHundredthsFloat((char *)&imuData[4]);
     heading = IMURegisters::decodeProtocolUnsignedHundredthsFloat((char *)&imuData[6]);
@@ -888,6 +1084,29 @@ bool processIMU() {
     }
     return true;
 }
+// -180..180
+float wrapDegrees(float d) {
+    while (d > 180) d -= 360;
+    while (d < -180) d += 360;
+    return d;
+}
+
+// False = a yaw jump faster than the robot can turn: ignore it, unless IMU_CONFIRM_READS reads in a row agree.
+bool imuYawPlausible(float yaw) {
+    if (imuLastGoodMs == 0) return true;
+    float dt = min((millis() - imuLastGoodMs) / 1000.0f, 0.1f);   // after a long gap, the confirm count decides
+    if (fabsf(wrapDegrees(yaw - rawYaw)) <= IMU_MAX_RATE_DPS * dt + 2) {
+        imuConfirmCount = 0;
+        return true;
+    }
+    bool agrees = imuConfirmCount > 0 && fabsf(wrapDegrees(yaw - imuCandidateYaw)) <= IMU_MAX_RATE_DPS * 0.03f;
+    imuConfirmCount = agrees ? imuConfirmCount + 1 : 1;
+    imuCandidateYaw = yaw;
+    if (imuConfirmCount < IMU_CONFIRM_READS) return false;
+    imuConfirmCount = 0;
+    return true;
+}
+
 float pidStraighten() {
     currentYaw = rawYaw - zeroOffset;
     if (currentYaw > 180)  { 
@@ -931,15 +1150,29 @@ void armReceive(const proto::ArmTargetHead &h, const uint8_t *servos) {
         return;
     }
 
+    if (h.flags & proto::ARM_UNCAP) {
+        memcpy(&capPendingParams, servos, sizeof(capPendingParams));
+        capPending = true;
+        armHasPending = false;
+        armPendingN = n;
+        armLastN = n;
+        return;
+    }
+
     for (uint8_t i = 0; i < ARM_MAX; i++) {
         proto::ArmServo s = {0, ARM_DEFAULT_SPEED, ARM_DEFAULT_ACC};   // servos past count: left alone anyway
         if (i < h.count) memcpy(&s, servos + i * sizeof(proto::ArmServo), sizeof(s));
         armPendingUse[i] = i < h.count && (h.useMask & (1 << i));      // bit 0 = "null" = leave that servo alone
+        armPendingRel[i] = armPendingUse[i] && (h.relMask & (1 << i));
         armPendingPos[i] = s.pos;
         armPendingSpeed[i] = s.speed;
         armPendingAcc[i] = s.acc;
     }
     armPendingGrip = h.flags & proto::ARM_GRIP;
+    armPendingSpin = h.flags & proto::ARM_SPIN;
+    armPendingSpinStop = h.flags & proto::ARM_SPIN_STOP;
+    armPendingSqueeze = h.flags & proto::ARM_SQUEEZE;
+    armPendingManual = h.flags & proto::ARM_MANUAL;
     armPendingN = n;
     armHasPending = true;
     armLastN = n;
@@ -957,13 +1190,70 @@ void armApply() {
         armFreeze(armStopMask);
         return;
     }
+    if (capPending) {
+        capPending = false;
+        capStart(capPendingParams);
+        return;
+    }
     if (!armHasPending) return;
+    if (capPhase != CAP_OFF && (armPendingUse[cap.wristIdx] || armPendingUse[cap.uncapIdx])) {
+        Serial.println("uncap: a new goal for the wrist / uncapper, uncap stopped");
+        capFinish(proto::CAP_STOPPED);
+    }
+    if (armPendingSpin || armPendingSpinStop) {
+        armHasPending = false;
+        for (uint8_t i = 0; i < armCount; i++) {
+            if (!armPendingUse[i]) continue;
+            if (armPendingSpin) armSpin(i, armPendingSpeed[i], armPendingAcc[i]);
+            else armSpinStop(i);
+        }
+        return;
+    }
+    if (armPendingSqueeze) {   // no move: the goal stays where the grip left it (fully closed)
+        armHasPending = false;
+        for (uint8_t i = 0; i < armCount; i++) {
+            if (!armPendingUse[i]) continue;
+            gripSetTorque(i, GRIP_FULL_TORQUE);
+            if (gripActive && i == gripIdx) gripSqueezeHard = true;
+            Serial.printf("arm servo %u: squeezing at full torque\n", armIds[i]);
+            break;
+        }
+        return;
+    }
+    for (uint8_t i = 0; i < armCount; i++) {   // a position goal for a spinning servo: straight back to position mode
+        if (armPendingUse[i] && armSpinState[i] != SPIN_OFF) {
+            uint8_t sb[2] = {0, 0};
+            servo.general_write(armIds[i], REG_GOAL_SPEED_L, sb, 2);
+            armSetMode(i, 0);
+            armSpinState[i] = SPIN_OFF;
+        }
+    }
     if (gripActive && armPendingUse[gripIdx]) {   // a new goal for the gripper replaces the grip
         gripActive = false;
         gripState = proto::GRIP_IDLE;
     }
     if (armPendingUse[gripIdx]) gripStopPos = proto::GRIP_POS_UNKNOWN;   // the gripper moves: last grip's stop is stale
 
+    for (uint8_t i = 0; i < armCount; i++) {   // start-relative servo: its start + pos
+        if (!armPendingUse[i] || armPendingRel[i] || !(armStartRelMask & (1 << i))) continue;
+        if (!(armStartKnown & (1 << i))) {
+            armPendingUse[i] = false;
+            Serial.printf("arm servo %u: start position not read yet, its goal %d skipped\n", armIds[i], armPendingPos[i]);
+            continue;
+        }
+        armPendingPos[i] = (int16_t)constrain((long)armStartPos[i] + armPendingPos[i], -30719L, 30719L);
+    }
+    for (uint8_t i = 0; i < armCount; i++) {   // by(...): current position + amount
+        if (!armPendingRel[i]) continue;
+        int16_t now;
+        ServoStatus_t st = servo.read_pos(armIds[i], &now);
+        if (st.error_bits.bit_tx || st.error_bits.bit_rx) {
+            armPendingUse[i] = false;
+            Serial.printf("arm servo %u: no position reply, its by(%d) skipped\n", armIds[i], armPendingPos[i]);
+            continue;
+        }
+        armPendingPos[i] = (int16_t)constrain((long)now + armPendingPos[i], -30719L, 30719L);
+    }
     const bool *use = armPendingUse;
     const int16_t *pos = armPendingPos, *speed = armPendingSpeed;
     const uint8_t *acc = armPendingAcc;
@@ -983,8 +1273,20 @@ void armApply() {
         rows[count][3] = pos[i];
         count++;
     }
+    for (uint8_t i = 0; i < armCount; i++) {
+        if (use[i] && (armStalled & (1 << i))) armTorqueOnServo(i);   // limp after a stall: hold again
+    }
     if (count > 0) {
         servo.sync_write_pos_ex(rows, count);
+    }
+    uint8_t gripWith = armPendingGrip ? gripIdxFor(use) : 0xFF;
+    for (uint8_t i = 0; i < armCount; i++) {
+        if (!use[i]) continue;
+        armShort &= ~(1 << i);
+        if (armPendingManual) armManualMask |= 1 << i;
+        else armManualMask &= ~(1 << i);
+        if (i == gripWith) armWatching[i] = false;   // gripping is meant to stall: gripPoll handles it
+        else armWatchStart(i, pos[i]);
     }
     Serial.printf("arm n=%ld: sync_write %u servos\n", n, count);
     if (armPendingGrip) {
@@ -1053,8 +1355,17 @@ void armDebugPoll() {
 void armFreeze(uint8_t mask) {
     int16_t rows[ARM_MAX][4];
     uint8_t count = 0;
+    if (capPhase != CAP_OFF && (mask == 0 || (mask & ((1 << cap.wristIdx) | (1 << cap.uncapIdx))))) {
+        capPhase = CAP_OFF;          // the freeze below stops the uncapper and holds the wrist
+        capState = proto::CAP_STOPPED;
+        Serial.println("uncap: stopped by the arm stop / e-stop");
+    }
     for (uint8_t i = 0; i < armCount; i++) {
         if (mask != 0 && !(mask & (1 << i))) continue;
+        armWatching[i] = false;
+        if (armSpinState[i] != SPIN_OFF) armManualMask &= ~(1 << i);
+        if (armSpinState[i] == SPIN_ON) { armSpinStop(i); continue; }
+        if (armSpinState[i] == SPIN_STOPPING) continue;
         int16_t pos;
         ServoStatus_t st = servo.read_pos(armIds[i], &pos);
         if (st.error_bits.bit_tx || st.error_bits.bit_rx) {
@@ -1066,9 +1377,19 @@ void armFreeze(uint8_t mask) {
         rows[count][2] = ARM_DEFAULT_SPEED;
         rows[count][3] = pos;
         count++;
+        armManualMask &= ~(1 << i);
     }
     if (count > 0) servo.sync_write_pos_ex(rows, count);
     Serial.printf(mask ? "arm stop: froze %u servos (mask)\n" : "arm E-STOP: froze %u of %u servos\n", count, armCount);
+}
+
+void armManualLinkCheck() {
+    static unsigned long lastFreeze = 0;
+    if (armManualMask == 0 || millis() - lastMessageTime <= MANUAL_LINK_LOST_MS) return;
+    if (millis() - lastFreeze < MANUAL_FREEZE_RETRY_MS) return;
+    lastFreeze = millis();
+    Serial.println("manual mode: no packets from the PC, freezing the joints it was moving");
+    armFreeze(armManualMask);
 }
 
 // Torque on for every arm servo in the active config, in one broadcast packet (register 40 = 0x28).
@@ -1093,6 +1414,15 @@ void armReceiveConfig(const uint8_t *ids, const proto::ArmLimit *lims, uint8_t c
     gripLoadMs = tail.gripLoadMs;
     gripHoldMax = tail.gripHoldMax;
     gripTimeoutMs = tail.gripTimeoutMs;
+    stallLoad = tail.stallLoad;
+    stallMs = tail.stallMs;
+    stallSteps = tail.stallSteps;
+    armStartRelMask = tail.startRelMask;
+    if (tail.startToken != armStartToken) {   // the PC script (re)started: where those servos are now = its start
+        armStartToken = tail.startToken;
+        armStartKnown = 0;
+        armStartCapturePending = true;
+    }
 
     dbgCfgArrived = true;
     uint8_t newIds[ARM_MAX];
@@ -1149,6 +1479,9 @@ void armApplyConfig() {
 
     memcpy(armIds, ids, count);
     armCount = count;
+    for (uint8_t i = 0; i < ARM_MAX; i++) armWatching[i] = false;
+    for (uint8_t i = 0; i < ARM_MAX; i++) armSpinState[i] = SPIN_OFF;
+    armStalled = armShort = armManualMask = 0;   // the bits follow the new id order
     Serial.printf("arm config: %u servos, limits:", count);
     for (uint8_t i = 0; i < count; i++) {
         if (lims[i].min == 0 && lims[i].max == 0) Serial.printf(" %u left alone", ids[i]);
@@ -1157,6 +1490,16 @@ void armApplyConfig() {
     Serial.println();
     armTorqueOn();
     armCheckAll();   // the armMissing bits follow the new id order
+    for (uint8_t i = 0; i < count; i++) {   // velocity mode is saved in the servo: a reboot mid-spin leaves it on
+        uint8_t mode = 0;
+        ServoStatus_t st = servo.general_read(ids[i], REG_MODE, &mode, 1);
+        if (st.error_bits.bit_rx || st.error_bits.bit_tx || mode == 0) continue;
+        uint8_t zero[2] = {0, 0};
+        servo.general_write(ids[i], REG_GOAL_SPEED_L, zero, 2);
+        armSpinState[i] = SPIN_ON;
+        armSpinStop(i);   // armSpinPoll holds it where it stops and switches to position mode
+        Serial.printf("arm servo %u was left in velocity mode: stopping it\n", ids[i]);
+    }
     if (DEBUG_ARM) {
         Serial.print("  ids:");
         for (uint8_t i = 0; i < count; i++) Serial.printf(" %u", ids[i]);
@@ -1189,6 +1532,28 @@ void armApplyConfig() {
     }
 }
 
+// Called from loop(): read the start-relative servos once per startToken (retried until each one answers).
+void armCaptureStart() {
+    static unsigned long lastTry = 0;
+    if (!armStartCapturePending || armCfgHasPending || millis() - lastTry < ARM_START_RETRY_MS) return;
+    lastTry = millis();
+    bool missing = false;
+    for (uint8_t i = 0; i < armCount; i++) {
+        if (!(armStartRelMask & (1 << i)) || (armStartKnown & (1 << i))) continue;
+        int16_t pos;
+        ServoStatus_t st = servo.read_pos(armIds[i], &pos);
+        if (st.error_bits.bit_tx || st.error_bits.bit_rx) {
+            missing = true;
+            Serial.printf("arm servo %u: no position reply, start not stored yet (its moves are skipped)\n", armIds[i]);
+            continue;
+        }
+        armStartPos[i] = pos;
+        armStartKnown |= 1 << i;
+        Serial.printf("arm servo %u: start position %d (its poses are steps from here)\n", armIds[i], pos);
+    }
+    armStartCapturePending = missing;
+}
+
 // --- gripper: close until it grips --- //
 
 // Called from armApply() right after the move towards goal (fully closed) was sent.
@@ -1206,10 +1571,23 @@ void gripBegin(uint8_t idx, int16_t goal, int16_t speed, uint8_t acc) {
     gripAcc = acc;
     gripStart = gripLastRead = millis();
     gripHigh = false;
+    gripSqueezeHard = false;
     gripLastLoad = 0;
     gripActive = true;
     gripState = proto::GRIP_CLOSING;
     Serial.printf("grip servo %u: closing %d -> %d (load %d for %u ms)\n", armIds[idx], pos, goal, gripLoad, gripLoadMs);
+}
+
+// The goal stays at fully closed, so it keeps squeezing.
+void gripDone(int16_t pos) {
+    long hold = constrain(gripHighSum / gripHighCount, 0L, (long)constrain(gripHoldMax, 0, 1000));
+    if (gripSqueezeHard) hold = GRIP_FULL_TORQUE;
+    gripSetTorque(gripIdx, (uint16_t)hold);
+    gripActive = false;
+    gripState = proto::GRIP_GRIPPED;
+    gripStopPos = pos;
+    Serial.printf("grip servo %u: gripped at %d (load %d), squeezing with torque %ld\n", armIds[gripIdx], pos,
+                  gripLastLoad, hold);
 }
 
 // Called every loop(): one read every GRIP_READ_MS while a grip is running (~1 ms if the servo answers).
@@ -1233,22 +1611,17 @@ void gripPoll() {
     gripLastLoad = load;
 
     if (abs(load) >= gripLoad) {
-        if (!gripHigh) {
+        if (!gripHigh || abs(pos - gripHighPos) >= stallSteps) {
             gripHigh = true;
             gripHighSince = now;
+            gripHighPos = pos;
             gripHighSum = 0;
             gripHighCount = 0;
         }
         gripHighSum += abs(load);
         gripHighCount++;
         if (now - gripHighSince >= gripLoadMs) {
-            long hold = constrain(gripHighSum / gripHighCount, 0L, (long)constrain(gripHoldMax, 0, 1000));
-            gripSetTorque(gripIdx, (uint16_t)hold);   // goal stays at fully closed
-            gripActive = false;
-            gripState = proto::GRIP_GRIPPED;
-            gripStopPos = pos;
-            Serial.printf("grip servo %u: gripped at %d (load %d), squeezing with torque %ld\n", armIds[gripIdx], pos,
-                          load, hold);
+            gripDone(pos);
             return;
         }
     } else {
@@ -1262,6 +1635,10 @@ void gripPoll() {
         return;
     }
     if (now - gripStart >= gripTimeoutMs) {
+        if (gripHigh) {   // still pushing on something that gives slowly (a squashing bottle)
+            gripDone(pos);
+            return;
+        }
         gripHoldAt(pos);
         gripState = proto::GRIP_TIMEOUT;
         gripStopPos = pos;
@@ -1314,4 +1691,283 @@ void armHealthCheck() {
     lastCheck = millis();
     if (next >= armCount) next = 0;
     armCheckServo(next++);
+}
+
+// --- stall watch --- //
+
+// The servo armApply() grips with: the first one in the target (same rule as its gripBegin call).
+uint8_t gripIdxFor(const bool *use) {
+    for (uint8_t i = 0; i < armCount; i++) if (use[i]) return i;
+    return 0xFF;
+}
+
+void armTorqueOnServo(uint8_t idx) {
+    uint8_t on = 1;
+    servo.general_write(armIds[idx], REG_TORQUE_ENABLE, &on, 1);
+    armStalled &= ~(1 << idx);
+    Serial.printf("stall watch servo %u: torque back on for its new goal\n", armIds[idx]);
+}
+
+void armWatchStart(uint8_t idx, int16_t goal) {
+    armWatching[idx] = true;   // also tells the PC when it has arrived (Telem.armMoving)
+    armWatchGoal[idx] = goal;
+    armWatchBest[idx] = -1;
+    armWatchProgressAt[idx] = millis();
+}
+
+// Called every loop(): reads the next watched servo's position + load (registers 56-61) every ARM_WATCH_READ_MS.
+// Skipped while a grip is closing, so gripPoll() keeps the bus.
+void armWatchPoll() {
+    static unsigned long lastRead = 0;
+    static uint8_t next = 0;
+    if (gripActive || armCount == 0 || millis() - lastRead < ARM_WATCH_READ_MS) return;
+    uint8_t idx = 0xFF;
+    for (uint8_t k = 0; k < armCount; k++) {
+        uint8_t i = (next + k) % armCount;
+        if (armWatching[i]) { idx = i; break; }
+    }
+    if (idx == 0xFF) return;
+    next = idx + 1;
+    lastRead = millis();
+
+    uint8_t r[6];   // 56-57 position, 58-59 speed, 60-61 load
+    ServoStatus_t st = servo.general_read(armIds[idx], REG_PRESENT_POSITION_L, r, sizeof(r));
+    if (st.error_bits.bit_rx || st.error_bits.bit_tx) return;   // armHealthCheck reports missing servos
+    unsigned long now = millis();
+    int16_t pos = armFromSignMag(r[0] | (r[1] << 8));
+    uint16_t raw = r[4] | (r[5] << 8);
+    int16_t load = (raw & 0x400) ? -(int16_t)(raw & 0x3FF) : (int16_t)(raw & 0x3FF);   // sign in bit 10
+    int16_t dist = abs(armWatchGoal[idx] - pos);
+
+    if (dist <= ARM_GOAL_DONE_STEPS) {
+        armWatching[idx] = false;
+        return;
+    }
+    if (armWatchBest[idx] < 0 || dist <= armWatchBest[idx] - stallSteps) {
+        armWatchBest[idx] = dist;
+        armWatchProgressAt[idx] = now;
+        return;
+    }
+    if (stallMs == 0 || now - armWatchProgressAt[idx] < stallMs) return;
+
+    armWatching[idx] = false;
+    if (abs(load) >= stallLoad) {
+        uint8_t off = 0;
+        servo.general_write(armIds[idx], REG_TORQUE_ENABLE, &off, 1);
+        armStalled |= 1 << idx;
+        Serial.printf("STALL servo %u: stuck at %d (goal %d) with load %d for %u ms: TORQUE CUT\n", armIds[idx], pos,
+                      armWatchGoal[idx], load, stallMs);
+    } else {
+        armShort |= 1 << idx;
+        Serial.printf("stall watch servo %u: stopped at %d, short of goal %d (load %d, low): left on\n", armIds[idx],
+                      pos, armWatchGoal[idx], load);
+    }
+}
+
+// --- velocity mode --- //
+
+// Register 33 (0 = position, 1 = velocity). Torque off while it changes (the servo may refuse while driving).
+// Saved write, like the bench bridge's set_mode.
+void armSetMode(uint8_t idx, uint8_t mode) {
+    uint8_t off = 0, on = 1, unlock = 0, lock = 1;
+    servo.general_write(armIds[idx], REG_TORQUE_ENABLE, &off, 1);
+    servo.general_write(armIds[idx], REG_LOCK, &unlock, 1);
+    servo.general_write(armIds[idx], REG_MODE, &mode, 1);
+    servo.general_write(armIds[idx], REG_LOCK, &lock, 1);
+    servo.general_write(armIds[idx], REG_TORQUE_ENABLE, &on, 1);
+}
+
+void armSpin(uint8_t idx, int16_t speed, uint8_t acc) {
+    armWatching[idx] = false;
+    uint16_t s = armSignMag(constrain(speed, -3400, 3400));
+    uint8_t sb[2] = {(uint8_t)(s & 0xFF), (uint8_t)(s >> 8)}, zero[2] = {0, 0};
+    if (armSpinState[idx] != SPIN_ON) {
+        servo.general_write(armIds[idx], REG_GOAL_SPEED_L, zero, 2);   // speed 0 before the switch
+        armSetMode(idx, 1);
+    }
+    servo.general_write(armIds[idx], REG_ACC, &acc, 1);
+    servo.general_write(armIds[idx], REG_GOAL_SPEED_L, sb, 2);
+    armSpinState[idx] = SPIN_ON;
+    Serial.printf("spin servo %u: velocity mode, speed %d (acc %u)\n", armIds[idx], speed, acc);
+}
+
+// Brake now; armSpinPoll() finishes once it has stopped (no waiting here, the drive keeps running).
+void armSpinStop(uint8_t idx) {
+    if (armSpinState[idx] != SPIN_ON) return;
+    uint8_t acc = SPIN_STOP_ACC, zero[2] = {0, 0};
+    servo.general_write(armIds[idx], REG_ACC, &acc, 1);
+    servo.general_write(armIds[idx], REG_GOAL_SPEED_L, zero, 2);
+    armSpinState[idx] = SPIN_STOPPING;
+    armSpinStopAt[idx] = millis();
+    Serial.printf("spin servo %u: stopping\n", armIds[idx]);
+}
+
+// A stopped spin: make where it stopped the goal (register 42 only, so it doesn't drive back to an old goal),
+// then position mode.
+void armSpinPoll() {
+    for (uint8_t i = 0; i < armCount; i++) {
+        if (armSpinState[i] != SPIN_STOPPING || millis() - armSpinStopAt[i] < SPIN_STOP_SETTLE_MS) continue;
+        int16_t pos;
+        ServoStatus_t st = servo.read_pos(armIds[i], &pos);
+        if (st.error_bits.bit_tx || st.error_bits.bit_rx) {
+            Serial.printf("spin servo %u: no position reply, back to position mode on its old goal\n", armIds[i]);
+        } else {
+            uint16_t g = armSignMag(pos);
+            uint8_t gb[2] = {(uint8_t)(g & 0xFF), (uint8_t)(g >> 8)};
+            servo.general_write(armIds[i], REG_GOAL_POSITION_L, gb, 2);
+        }
+        armSetMode(i, 0);
+        armSpinState[i] = SPIN_OFF;
+        Serial.printf("spin servo %u: stopped, holding at %d, position mode\n", armIds[i], pos);
+    }
+}
+
+// --- uncap --- //
+
+void capWristTo(int16_t goal, int16_t speed) {
+    int16_t row[1][4] = {{armIds[cap.wristIdx], ARM_DEFAULT_ACC, speed, goal}};
+    armWatching[cap.wristIdx] = false;
+    servo.sync_write_pos_ex(row, 1);
+    capWristGoal = goal;
+}
+
+void capStart(const proto::UncapParams &c) {
+    if (c.wristIdx >= armCount || c.uncapIdx >= armCount || c.wristIdx == c.uncapIdx) {
+        Serial.printf("uncap: wrist / uncapper index %u / %u not in the arm config: not started\n", c.wristIdx,
+                      c.uncapIdx);
+        capState = proto::CAP_STOPPED;
+        return;
+    }
+    cap = c;
+    armWatching[cap.wristIdx] = false;
+    armSpin(cap.uncapIdx, cap.speed, cap.acc);
+    unsigned long now = millis();
+    capPhase = CAP_SPIN;
+    capState = proto::CAP_RUNNING;
+    capTries = 0;
+    capLidOff = false;
+    capProbing = false;
+    capHaveU = false;
+    capTurned = 0;
+    capStartMs = capPhaseMs = now;
+    capNextProbeMs = now + cap.probeEveryMs;
+    capStallSince = 0;
+    Serial.printf("uncap: unscrewing at %d, %s\n", cap.speed, cap.detect ? "lift checks on" : "spinning set turns");
+}
+
+// End of the uncap. Lid off / turns done have already let go; jammed / timeout / stopped just stop the uncapper
+// (the cap stays held) and put the wrist back where its lift try started.
+void capFinish(uint8_t result) {
+    if (armSpinState[cap.uncapIdx] == SPIN_ON) armSpinStop(cap.uncapIdx);
+    if (capPhase == CAP_SPIN && capProbing) capWristTo(capProbeFrom, cap.probeSpeed);
+    capPhase = CAP_OFF;
+    capState = result;
+    Serial.printf("uncap: done, state %u after %u tries\n", result, capTries);
+}
+
+void capRelease() {
+    capPhase = CAP_RELEASE;
+    capPhaseMs = millis();
+    capTurned = 0;
+    armSpin(cap.uncapIdx, -cap.speed, cap.acc);   // already in velocity mode: just turns the other way
+}
+
+void capPoll() {
+    if (capPhase == CAP_OFF || millis() - capLastRead < CAP_READ_MS) return;
+    capLastRead = millis();
+    uint8_t w[6], u[6];   // 56-57 position, 58-59 speed, 60-61 load
+    ServoStatus_t sw = servo.general_read(armIds[cap.wristIdx], REG_PRESENT_POSITION_L, w, sizeof(w));
+    ServoStatus_t su = servo.general_read(armIds[cap.uncapIdx], REG_PRESENT_POSITION_L, u, sizeof(u));
+    unsigned long now = millis();
+    if (now - capStartMs >= (unsigned long)cap.timeoutMs + cap.releaseTimeoutMs + 2 * CAP_WRIST_MOVE_MS + 2000) {
+        capFinish(proto::CAP_TIMEOUT);   // a servo stopped answering: don't run forever
+        return;
+    }
+    if (sw.error_bits.bit_rx || sw.error_bits.bit_tx || su.error_bits.bit_rx || su.error_bits.bit_tx) return;
+    int16_t wpos = armFromSignMag(w[0] | (w[1] << 8));
+    uint16_t wraw = w[4] | (w[5] << 8), uraw = u[4] | (u[5] << 8);
+    int16_t wload = (wraw & 0x400) ? -(int16_t)(wraw & 0x3FF) : (int16_t)(wraw & 0x3FF);
+    int16_t uload = (uraw & 0x400) ? -(int16_t)(uraw & 0x3FF) : (int16_t)(uraw & 0x3FF);
+    int16_t upos = armFromSignMag(u[0] | (u[1] << 8));
+    if (capHaveU) {
+        int16_t d = upos - capLastU;
+        capTurned += d > 2048 ? d - 4096 : d < -2048 ? d + 4096 : d;
+    }
+    capLastU = upos;
+    capHaveU = true;
+    long turnsX100 = labs(capTurned) * 100 / 4096;
+
+    if (capPhase == CAP_SPIN) {
+        if (now - capStartMs >= cap.timeoutMs) {
+            Serial.printf("uncap: lid still on after %u ms (%u tries)\n", cap.timeoutMs, capTries);
+            capFinish(proto::CAP_TIMEOUT);
+            return;
+        }
+        if (cap.stallMs > 0 && abs(uload) >= cap.stallLoad) {
+            if (capStallSince == 0) capStallSince = now;
+            else if (now - capStallSince >= cap.stallMs) {
+                Serial.printf("uncap: uncapper load %d for %u ms: jammed\n", uload, cap.stallMs);
+                capFinish(proto::CAP_JAMMED);
+                return;
+            }
+        } else {
+            capStallSince = 0;
+        }
+        if (!cap.detect) {
+            if (turnsX100 >= cap.capTurnsX100) capRelease();
+            return;
+        }
+        if (!capProbing) {
+            if (now >= capNextProbeMs && turnsX100 >= cap.minTurnsX100) {
+                capTries++;
+                capProbing = true;
+                capProbeFrom = wpos;
+                capProbeMs = now;
+                capHighSince = 0;
+                capWristTo(wpos + cap.probeRange, cap.probeSpeed);
+            }
+            return;
+        }
+        int16_t moved = wpos - capProbeFrom;
+        if (abs(wload) >= cap.probeLoad) {
+            if (capHighSince == 0) capHighSince = now;
+        } else {
+            capHighSince = 0;
+        }
+        bool capOn = capHighSince != 0 && now - capHighSince >= cap.probeLoadMs;
+        if (!capOn && moved >= cap.lidFreeSteps && abs(wload) < cap.probeLoad) {
+            Serial.printf("uncap: try %u moved %d up with load %d: lid off\n", capTries, moved, wload);
+            capLidOff = true;
+            capLidOffAt = wpos;
+            capProbing = false;
+            capRelease();
+            return;
+        }
+        bool noAnswer = now - capProbeMs > (unsigned long)cap.probeRange * 1000UL / max((int)cap.probeSpeed, 1) + 1000;
+        if (capOn || noAnswer) {
+            Serial.printf("uncap: try %u %s (moved %d, load %d), back down\n", capTries,
+                          capOn ? "cap still on" : "no answer", moved, wload);
+            capWristTo(capProbeFrom, cap.probeSpeed);
+            capProbing = false;
+            capNextProbeMs = now + cap.probeEveryMs;
+        }
+        return;
+    }
+    if (capPhase == CAP_RELEASE) {
+        if (turnsX100 < cap.releaseTurnsX100 && now - capPhaseMs < cap.releaseTimeoutMs) return;
+        armSpinStop(cap.uncapIdx);
+        if (!capLidOff) capLidOffAt = wpos;   // turns done: from where the wrist is now
+        capPhase = CAP_LIFT;                 // up a bit first, then the push down
+        capPhaseMs = now;
+        capWristTo(capLidOffAt + cap.lidOffLift, cap.wristSpeed);
+        return;
+    }
+    if (abs(wpos - capWristGoal) > ARM_GOAL_DONE_STEPS && now - capPhaseMs < CAP_WRIST_MOVE_MS) return;
+    if (capPhase == CAP_LIFT) {
+        capPhase = CAP_PUSH;
+        capPhaseMs = now;
+        capWristTo(capLidOffAt + cap.lidOffLift - cap.pushDown, cap.wristSpeed);
+        return;
+    }
+    capFinish(capLidOff ? proto::CAP_LID_OFF : proto::CAP_TURNS_DONE);
 }

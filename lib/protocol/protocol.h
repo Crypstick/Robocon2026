@@ -26,6 +26,7 @@ enum Type : uint8_t {
     ARM_TGT = 0x02,   // PC -> robot, resent until TELEM.armAckN == n
     ARM_CFG = 0x03,   // PC -> robot, once a second: arm servo IDs, angle limits, heading PID
     TELEM   = 0x81,   // robot -> PC, 20 Hz
+    MOTOR_PWR = 0x82, // robot -> PC, with each TELEM: what the ODrives' spinout / current-limit checks see
     LOG     = 0xF0,   // master -> PC: plain text (send errors, counters)
 };
 
@@ -49,14 +50,50 @@ struct __attribute__((packed)) Cmd {
 //   reads that servo's load, and once it grips it sets that servo's torque limit to the load it gripped with
 //   (capped at gripHoldMax) and keeps the goal at fully closed, so it keeps squeezing with that same force
 //   (grip settings in ArmConfigTail).
-enum ArmFlags : uint8_t { ARM_STOP = 1 << 0, ARM_GRIP = 1 << 1 };
+// ARM_SPIN: the servos in useMask go to velocity mode and turn at their entry's speed (acc = speeding up); pos
+//   is ignored. ARM_SPIN_STOP: the servos in useMask stop, hold where they stopped and go back to position mode.
+// ARM_SQUEEZE: the first servo in useMask (the gripper) gets its torque limit back to full and keeps its goal (no
+//   move, no stall watch): after a grip it keeps pushing towards fully closed as hard as the servo can.
+// ARM_UNCAP: no servo entries (count 0); an UncapParams follows the head instead. The robot unscrews the cap on
+//   its own (uncapper spin, wrist lift checks, let go, push down, lift) and reports in Telem.capState.
+// ARM_MANUAL: move as normal, but the goal is the end of the joint's range and an ARM_STOP follows when the stick is
+//   let go. If the PC goes quiet before that, the robot freezes these servos itself.
+enum ArmFlags : uint8_t { ARM_STOP = 1 << 0, ARM_GRIP = 1 << 1, ARM_SPIN = 1 << 2, ARM_SPIN_STOP = 1 << 3,
+                          ARM_UNCAP = 1 << 4, ARM_SQUEEZE = 1 << 5, ARM_MANUAL = 1 << 6 };
 struct __attribute__((packed)) ArmTargetHead {
     uint16_t n;          // target counter: a new n is a new target, repeats are ignored
     uint8_t flags;       // ArmFlags
     uint8_t useMask;     // bit i = move servo i (0 = leave that servo alone, "null" in the PC poses)
+    uint8_t relMask;     // bit i = servo i's pos is an amount added to where it is now (by(...) in the PC poses)
     uint8_t count;       // servo entries that follow, in ARM_CFG id order
 };
 struct __attribute__((packed)) ArmServo { int16_t pos; int16_t speed; uint8_t acc; };
+
+// Settings of one ARM_UNCAP (the PC's UNSCREW_CAP block). detect 1: while the uncapper spins, every probeEveryMs
+// (once it has turned minTurns) the wrist aims probeRange up at probeSpeed. |wrist load| >= probeLoad for
+// probeLoadMs = cap still on (wrist back down). Moved lidFreeSteps with the load under probeLoad = lid off: the
+// uncapper turns releaseTurns the other way (lets go), the wrist goes down pushDown, then up lidOffLift.
+// detect 0: spin capTurns, then let go. Uncapper |load| >= stallLoad for stallMs (jammed) or timeoutMs: it stops
+// where it is, nothing else moves. Turns are x100 (150 = 1.5 turns).
+struct __attribute__((packed)) UncapParams {
+    uint8_t wristIdx, uncapIdx;   // arm servo index (ARM_CFG id order)
+    int16_t speed;                // uncapper speed while unscrewing, sign = direction
+    uint8_t acc;
+    uint8_t detect;
+    uint16_t probeEveryMs;
+    int16_t probeRange, probeSpeed, probeLoad;
+    uint16_t probeLoadMs;
+    int16_t lidFreeSteps;
+    uint16_t minTurnsX100;
+    int16_t pushDown, lidOffLift, wristSpeed;
+    uint16_t releaseTurnsX100, releaseTimeoutMs, capTurnsX100, timeoutMs;
+    int16_t stallLoad;
+    uint16_t stallMs;             // 0 = no jam check
+};
+
+// Telem.capState
+enum CapState : uint8_t { CAP_IDLE = 0, CAP_RUNNING = 1, CAP_LID_OFF = 2, CAP_JAMMED = 3, CAP_TIMEOUT = 4,
+                          CAP_STOPPED = 5, CAP_TURNS_DONE = 6 };
 
 // ARM_CFG = uint8 count + count x uint8 id + count x ArmLimit (same order) + ArmConfigTail
 // Angle limits per servo (sign in bit 15 on the wire to the servo; plain int16 here). 0 / 0 = leave that servo's
@@ -68,6 +105,16 @@ struct __attribute__((packed)) ArmConfigTail {
     uint16_t gripLoadMs;      // how long the load must stay that high
     int16_t gripHoldMax;      // cap on the hold torque limit (register 48, 0..1000); the hold uses the grip load
     uint16_t gripTimeoutMs;   // give up and hold where it is after this long
+    // stall watch while a servo moves to its goal: no stallSteps closer for stallMs = stuck. Load at or above
+    // stallLoad then = torque cut (armStalled), otherwise it is only reported (armShort). stallMs 0 = off.
+    int16_t stallLoad;
+    uint16_t stallMs;
+    int16_t stallSteps;
+    // bit i = servo i's positions are steps from where it was at the PC script's start (it skips, so its absolute
+    // reading can't be trusted): the robot reads those servos when startToken changes, and a target pos becomes
+    // start + pos (by(...) stays current + amount). Telem.gripPos is then from the start too.
+    uint8_t startRelMask;
+    uint16_t startToken;      // new at every PC script start (never 0)
 };
 
 // Telem.gripState
@@ -95,17 +142,40 @@ struct __attribute__((packed)) Telem {
     uint8_t armMissing;       // bit i = arm servo i (ARM_CFG id order) gave no reply to its last check
     uint8_t odrvSilent;       // bit i = no heartbeat from odrv i+1 for over 1 s (its state / vel are stale)
     int16_t gripPos;          // where the gripper stopped on its last grip (GRIP_POS_UNKNOWN once it moves again)
+    uint8_t armStalled;       // bit i = arm servo i stuck under high load on its way to the goal: torque cut
+    uint8_t armShort;         // bit i = arm servo i stopped short of its goal with low load (only reported)
+    uint8_t armMoving;        // bit i = arm servo i is still on its way to its last goal
+    uint8_t capState;         // CapState of the last uncap
+    uint8_t capTries;         // lift tries in the last uncap
 };
 
 constexpr int16_t GRIP_POS_UNKNOWN = -32768;
 
+// MOTOR_PWR: per ODrive (odrv1..4), the peaks of its Get_Powers (0x1D) / Get_Iq (0x14) replies since the last
+// TELEM. "At" fields are from the same reply as the peak, so a spinout (mechanical power very negative while
+// electrical power is positive) shows up even when it lasts less than one 50 ms telemetry period.
+struct __attribute__((packed)) MotorPower {
+    int16_t elecMax;          // [W] highest electrical power
+    int16_t mechAtElecMax;    // [W] mechanical power in that reply
+    int16_t mechMin;          // [W] lowest (most negative) mechanical power
+    int16_t elecAtMechMin;    // [W] electrical power in that reply
+    int16_t iqMax;            // [0.01 A] measured Iq with the largest magnitude (signed)
+    int16_t iqSetAtIqMax;     // [0.01 A] Iq setpoint in that reply
+    int16_t velCmd;           // [0.01 turn/s] last velocity command sent to it (same sign as its vel estimate)
+    uint8_t powerReplies;     // Get_Powers replies in this window (0 = none: the power fields are 0)
+    uint8_t iqReplies;        // Get_Iq replies in this window (0 = none: the Iq fields are 0)
+};
+struct __attribute__((packed)) MotorPowers { MotorPower m[4]; };
+
 static_assert(sizeof(Header) == 2, "Header size");
 static_assert(sizeof(Cmd) == 15, "Cmd size");
-static_assert(sizeof(ArmTargetHead) == 5, "ArmTargetHead size");
+static_assert(sizeof(ArmTargetHead) == 6, "ArmTargetHead size");
 static_assert(sizeof(ArmServo) == 5, "ArmServo size");
 static_assert(sizeof(ArmLimit) == 4, "ArmLimit size");
-static_assert(sizeof(ArmConfigTail) == 20, "ArmConfigTail size");
-static_assert(sizeof(Telem) == 72, "Telem size");
+static_assert(sizeof(ArmConfigTail) == 29, "ArmConfigTail size");
+static_assert(sizeof(Telem) == 77, "Telem size");
+static_assert(sizeof(MotorPowers) == 64, "MotorPowers size");
+static_assert(sizeof(UncapParams) == 38, "UncapParams size");
 
 // ---- building a packet ----
 struct Writer {

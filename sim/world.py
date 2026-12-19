@@ -58,29 +58,29 @@ def _corner_signs(team=None):
     return (1 if "east" in c else -1), (1 if "north" in c else -1)
 
 
-def _operator_edge():
+def _operator_edge(team=None):
     """The edge the operator stands at: OPERATOR_EDGE if it is one of the team corner's two edges."""
-    corner = C.TEAM_CORNER[C.MY_TEAM]
+    corner = C.TEAM_CORNER[team or C.MY_TEAM]
     if C.OPERATOR_EDGE in corner:
         return C.OPERATOR_EDGE
     return "north" if "north" in corner else "south"
 
 
-def start_pose():
+def start_pose(team=None):
     """(x, y, yaw) of the robot in its team's start area, facing away from the operator."""
-    sx, sy = _corner_signs()
+    sx, sy = _corner_signs(team)
     c = HALF - C.EDGE - C.START_AREA / 2
-    yaw = {"north": -math.pi / 2, "south": math.pi / 2, "east": math.pi, "west": 0.0}[_operator_edge()]
+    yaw = {"north": -math.pi / 2, "south": math.pi / 2, "east": math.pi, "west": 0.0}[_operator_edge(team)]
     return sx * c, sy * c, yaw
 
 
-def operator_camera():
+def operator_camera(team=None):
     """Operator's eye: in the team's operator area just outside the start corner, ~1.6 m above the venue floor."""
-    sx, sy = _corner_signs()
+    sx, sy = _corner_signs(team)
     c = HALF - C.EDGE - C.START_AREA / 2
     out = HALF + 0.5
     z = C.EYE_HEIGHT - C.FIELD_RAISE
-    if _operator_edge() in ("north", "south"):
+    if _operator_edge(team) in ("north", "south"):
         return sx * c, sy * out, z
     return sx * out, sy * c, z
 
@@ -222,7 +222,7 @@ CATEGORY_LABEL = {"combustible": "COMBUSTIBLE", "plastic": "PLASTIC", "battery":
                   "recyclable": "RECYCLABLE"}
 
 
-def field_labels():
+def field_labels(my_team=None):
     """(x, y, z, text) for the text the viewer draws on the field: each sorting area's category, the start areas
     and the scatter area."""
     out = []
@@ -232,12 +232,19 @@ def field_labels():
     c = HALF - C.EDGE - C.START_AREA / 2
     for n, team in enumerate(C.TEAMS, 1):
         sx, sy = _corner_signs(team)
-        out.append((sx * c, sy * c, 0.05, f"start {n} {team}" + (" (you)" if team == C.MY_TEAM else "")))
+        out.append((sx * c, sy * c, 0.05, f"start {n} {team}" + (" (you)" if team == (my_team or C.MY_TEAM) else "")))
     out.append((0.0, 0.0, 0.05, "scatter area"))
     return out
 
 
-def _robot(x, y, yaw):
+def robot_part(team, part):
+    """Name of a robot's body / joint / site / geom in the model: every robot has the same parts."""
+    return f"{team}_{part}"
+
+
+def _robot(team, cameras):
+    """One robot standing in its team's start area; `cameras` adds its chase and arm close-up views."""
+    x, y, _ = start_pose(team)
     L, W = C.CHASSIS
     z0, z1 = C.CHASSIS_Z
     wheels = []
@@ -254,69 +261,72 @@ def _robot(x, y, yaw):
     btop = min(b[2] - 0.05, z1 + bh)
     bz = btop - bh
     vis = 'contype="0" conaffinity="0" mass="0"'
-    basket = (f'<body name="basket" pos="{b[0]:.4f} {b[1]:.4f} {bz:.4f}">'
+    basket = (f'<body name="{team}_basket" pos="{b[0]:.4f} {b[1]:.4f} {bz:.4f}">'
               f'<geom type="box" size="{bw/2} {bd/2} 0.003" pos="0 0 0.003" rgba="0.9 0.9 0.9 0.6" {vis}/>'
               f'<geom type="box" size="0.003 {bd/2} {bh/2}" pos="{bw/2} 0 {bh/2}" rgba="0.9 0.9 0.9 0.4" {vis}/>'
               f'<geom type="box" size="0.003 {bd/2} {bh/2}" pos="{-bw/2} 0 {bh/2}" rgba="0.9 0.9 0.9 0.4" {vis}/>'
               f'<geom type="box" size="{bw/2} 0.003 {bh/2}" pos="0 {bd/2} {bh/2}" rgba="0.9 0.9 0.9 0.4" {vis}/>'
               f'<geom type="box" size="{bw/2} 0.003 {bh/2}" pos="0 {-bd/2} {bh/2}" rgba="0.9 0.9 0.9 0.4" {vis}/>'
-              f'<site name="basket_site" pos="0 0 {bh}" size="0.01"/></body>')
+              f'<site name="{team}_basket_site" pos="0 0 {bh}" size="0.01"/></body>')
     ftop = max(z1 + 0.06, u[2] - 0.12)
-    uncapper = (f'<body name="uncapper" pos="{u[0]:.4f} {u[1]:.4f} 0">'
+    uncapper = (f'<body name="{team}_uncapper" pos="{u[0]:.4f} {u[1]:.4f} 0">'
                 f'<geom type="cylinder" size="0.012 {(ftop - 0.05 - z1)/2:.4f}" pos="0 0 {(ftop - 0.05 + z1)/2:.4f}" '
                 f'rgba="0.3 0.3 0.3 1" {vis}/>'
-                f'<body name="funnel" pos="0 0 {ftop - 0.025:.4f}"><joint name="j_uncapper" type="hinge" axis="0 0 1"/><inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>'
+                f'<body name="{team}_funnel" pos="0 0 {ftop - 0.025:.4f}"><joint name="{team}_j_uncapper" type="hinge" axis="0 0 1"/><inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>'
                 f'<geom type="cylinder" size="0.0435 0.025" rgba="0.12 0.12 0.12 0.85" {vis}/>'
                 f'<geom type="box" size="0.044 0.004 0.026" rgba="0.9 0.4 0.1 1" {vis}/></body>'
-                f'<site name="funnel_site" pos="0 0 {ftop:.4f}" size="0.01"/></body>')
+                f'<site name="{team}_funnel_site" pos="0 0 {ftop:.4f}" size="0.01"/></body>')
     L1, L2, H = C.BOOM_LEN, C.WRIST_LEN, C.HAND_LEN
     ab = C.ARM_BASE
     pedestal = (f'<geom type="cylinder" size="0.085 {(ab[2] - z1) / 2:.4f}" pos="{ab[0]} {ab[1]} {(ab[2] + z1) / 2:.4f}" '
                 f'rgba="0.35 0.35 0.38 1" {vis}/>') if ab[2] > z1 + 0.005 else ""   # turntable bearing / mount
     fh = (H + 0.015 - 0.03) / 2      # half length of a finger: from the palm to just past the grip centre
-    arm = (f'<body name="turntable" pos="{_f(C.ARM_BASE)}" gravcomp="1">'
-           f'<joint name="j_shoulder" type="hinge" axis="0 0 1"/><inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>'
+    arm = (f'<body name="{team}_turntable" pos="{_f(C.ARM_BASE)}" gravcomp="1">'
+           f'<joint name="{team}_j_shoulder" type="hinge" axis="0 0 1"/><inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>'
            f'<geom type="cylinder" size="0.07 0.015" pos="0 0 0.015" rgba="0.25 0.25 0.28 1" {vis}/>'
-           f'<body name="boom" pos="0 0 {C.PIVOT_UP}" gravcomp="1"><joint name="j_elbow" type="hinge" axis="0 -1 0"/><inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>'
+           f'<body name="{team}_boom" pos="{C.PIVOT_FORWARD} 0 {C.PIVOT_UP}" gravcomp="1"><joint name="{team}_j_elbow" type="hinge" axis="0 -1 0"/><inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>'
            f'<geom type="capsule" size="0.018" fromto="0 0 0 {L1} 0 0" rgba="0.85 0.85 0.88 1" {vis}/>'
-           f'<body name="wrist" pos="{L1} 0 0" gravcomp="1"><joint name="j_wrist" type="hinge" axis="0 -1 0"/><inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>'
+           f'<body name="{team}_wrist" pos="{L1} 0 0" gravcomp="1"><joint name="{team}_j_wrist" type="hinge" axis="0 -1 0"/><inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>'
            f'<geom type="cylinder" size="0.03 0.03" euler="90 0 0" rgba="0.3 0.3 0.32 1" {vis}/>'
            f'<geom type="capsule" size="0.014" fromto="0 0 0 {L2:.4f} 0 0" rgba="0.85 0.85 0.88 1" {vis}/>'
            # the hand: its x axis is the jaws' direction (down at HOME); wrist_rotate turns it about that axis
-           f'<body name="hand" pos="{L2:.4f} 0 0" axisangle="0 -1 0 {math.degrees(C.HAND_PITCH):.2f}" gravcomp="1">'
-           f'<body name="roll" gravcomp="1"><joint name="j_roll" type="hinge" axis="1 0 0"/><inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>'
+           f'<body name="{team}_hand" pos="{L2:.4f} 0 0" axisangle="0 -1 0 {math.degrees(C.HAND_PITCH):.2f}" gravcomp="1">'
+           f'<body name="{team}_roll" gravcomp="1"><joint name="{team}_j_roll" type="hinge" axis="1 0 0"/><inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>'
            f'<geom type="cylinder" size="0.018 0.02" euler="0 90 0" rgba="0.3 0.3 0.32 1" {vis}/>'
            f'<geom type="box" size="0.01 0.07 0.014" pos="0.02 0 0" rgba="0.25 0.25 0.28 1" {vis}/>'
-           f'<site name="grip" pos="{H:.4f} 0 0" size="0.008" rgba="1 0 0 0.5"/>'
-           f'<body name="jaw_l" pos="0.03 0 0" gravcomp="1"><joint name="j_jaw_l" type="slide" axis="0 1 0"/><inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>'
+           f'<site name="{team}_grip" pos="{H:.4f} 0 0" size="0.008" rgba="1 0 0 0.5"/>'
+           f'<body name="{team}_jaw_l" pos="0.03 0 0" gravcomp="1"><joint name="{team}_j_jaw_l" type="slide" axis="0 1 0"/><inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>'
            f'<geom type="box" size="{fh:.4f} 0.004 0.014" pos="{fh:.4f} 0 0" rgba="0.95 0.5 0.1 1" {vis}/></body>'
-           f'<body name="jaw_r" pos="0.03 0 0" gravcomp="1"><joint name="j_jaw_r" type="slide" axis="0 -1 0"/><inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>'
+           f'<body name="{team}_jaw_r" pos="0.03 0 0" gravcomp="1"><joint name="{team}_j_jaw_r" type="slide" axis="0 -1 0"/><inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>'
            f'<geom type="box" size="{fh:.4f} 0.004 0.014" pos="{fh:.4f} 0 0" rgba="0.95 0.5 0.1 1" {vis}/></body>'
            f'</body></body></body></body></body>')
     cone = (f'<geom type="cylinder" size="0.016 0.028" pos="{-L/2 + 0.05:.3f} 0 {z1 + 0.028:.3f}" '
-            f'rgba="{_rgba(C.TEAM_RGBA[C.MY_TEAM])}" {vis}/>')
+            f'rgba="{_rgba(C.TEAM_RGBA[team])}" {vis}/>')
     arrow = (f'<geom type="box" size="0.06 0.012 0.002" pos="{L/2 - 0.08:.3f} 0 {z1 + 0.002:.3f}" '
              f'rgba="1 1 1 1" {vis}/>')
+    views = (f'<camera name="chase" pos="-1.1 0 0.85" xyaxes="0 -1 0 0.6 0 0.8"/>'
+             f'<camera name="arm_closeup" pos="0.05 -0.55 0.55" mode="targetbody" target="{team}_wrist"/>') if cameras else ""
     # not rotated here: the slide joints must stay along world x / y. The start heading is set on the yaw hinge.
-    return (f'<body name="robot" pos="{x:.4f} {y:.4f} 0">'
-            f'<joint name="rx" type="slide" axis="1 0 0" damping="0"/>'
-            f'<joint name="ry" type="slide" axis="0 1 0" damping="0"/>'
-            f'<joint name="ryaw" type="hinge" axis="0 0 1" damping="0"/>'
+    return (f'<body name="{team}_robot" pos="{x:.4f} {y:.4f} 0">'
+            f'<joint name="{team}_rx" type="slide" axis="1 0 0" damping="0"/>'
+            f'<joint name="{team}_ry" type="slide" axis="0 1 0" damping="0"/>'
+            f'<joint name="{team}_ryaw" type="hinge" axis="0 0 1" damping="0"/>'
             f'<inertial pos="0 0 0.07" mass="{C.ROBOT_MASS}" diaginertia="0.3 0.3 0.5"/>'
-            f'<geom name="chassis" type="box" size="{L/2} {W/2} {(z1-z0)/2:.4f}" pos="0 0 {(z0+z1)/2:.4f}" '
-            f'rgba="{_rgba(C.TEAM_RGBA[C.MY_TEAM])}" mass="0" friction="0.3 0.005 0.0001"/>'
+            f'<geom name="{team}_chassis" type="box" size="{L/2} {W/2} {(z1-z0)/2:.4f}" pos="0 0 {(z0+z1)/2:.4f}" '
+            f'rgba="{_rgba(C.TEAM_RGBA[team])}" mass="0" friction="0.3 0.005 0.0001"/>'
             f'<geom type="box" size="{L/2 - 0.02} {W/2 - 0.02} 0.004" pos="0 0 {z1 + 0.004:.4f}" '
             f'rgba="0.85 0.85 0.85 0.9" {vis}/>'
             f'{"".join(wheels)}{cone}{arrow}{basket}{uncapper}{pedestal}{arm}'
-            f'<camera name="chase" pos="-1.1 0 0.85" xyaxes="0 -1 0 0.6 0 0.8"/>'
-            f'<camera name="arm_closeup" pos="0.05 -0.55 0.55" mode="targetbody" target="wrist"/>'
-            f'</body>')
+            f'{views}</body>')
 
 
-def build_xml():
+def build_xml(teams=None, view_team=None):
+    """The field with a robot for each of `teams`. The cameras are `view_team`'s (default: MY_TEAM for both); they don't
+    change the state, so every LAN player can build their own view of the same match."""
+    view_team = view_team or C.MY_TEAM
     bl = bins()
-    x, y, yaw = start_pose()
-    ox, oy, oz = operator_camera()
+    ox, oy, oz = operator_camera(view_team)
+    robots = "".join(_robot(team, team == view_team) for team in teams or [C.MY_TEAM])
     items = []
     for n, (name, kind) in enumerate(item_specs()):
         items.append(_item_body(name, kind, (20 + (n % 10) * 0.2, 20 + (n // 10) * 0.2, -C.FIELD_RAISE + 0.05)))
@@ -346,7 +356,7 @@ def build_xml():
     <body name="look" mocap="true" pos="{1.0 * (1 if ox > 0 else -1)} {1.0 * (1 if oy > 0 else -1)} 0"/>
     <camera name="operator" pos="{ox:.3f} {oy:.3f} {oz:.3f}" mode="targetbody" target="look" fovy="{C.OPERATOR_FOVY}"/>
     <camera name="top" pos="0 0 8.2" xyaxes="1 0 0 0 1 0" fovy="45"/>
-    {_robot(x, y, yaw)}
+    {robots}
     {"".join(items)}
   </worldbody>
 </mujoco>"""

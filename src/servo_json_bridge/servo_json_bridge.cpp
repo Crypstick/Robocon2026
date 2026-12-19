@@ -55,6 +55,77 @@ int16_t valueAt(JsonVariantConst v, size_t i, int16_t fallback) {
   return v.isNull() ? fallback : v.as<int16_t>();
 }
 
+// --- stall watch: a move with "stall":[load, ms, steps] is read in turn until each servo gets to its goal. No
+// `steps` closer for `ms`: |load| >= `load` = torque cut, otherwise only reported. Sends
+// {"type":"stall","id":..,"pos":..,"goal":..,"load":..,"cut":0/1}. --- //
+const int16_t WATCH_DONE_STEPS = 20;          // this close to the goal = arrived
+const unsigned long WATCH_READ_MS = 15;       // one servo read per this, round robin
+struct Watch {
+  bool on;
+  uint8_t id;
+  int16_t goal, best;                         // best = closest it has got, -1 = not read yet
+  int16_t load, steps;
+  uint16_t ms;
+  unsigned long progressAt;
+};
+Watch watches[MAX_SERVOS];
+
+void watchStop(uint8_t id) {
+  for (Watch &w : watches) if (w.on && w.id == id) w.on = false;
+}
+
+void watchStart(uint8_t id, int16_t goal, JsonArrayConst stall) {
+  watchStop(id);
+  if (stall.isNull() || stall.size() != 3 || stall[1].as<uint16_t>() == 0) return;
+  for (Watch &w : watches) {
+    if (w.on) continue;
+    w = {true, id, goal, -1, stall[0].as<int16_t>(), stall[2].as<int16_t>(), stall[1].as<uint16_t>(), millis()};
+    return;
+  }
+}
+
+void watchPoll() {
+  static unsigned long lastRead = 0;
+  static size_t next = 0;
+  if (millis() - lastRead < WATCH_READ_MS) return;
+  Watch *w = nullptr;
+  for (size_t k = 0; k < MAX_SERVOS; k++) {
+    size_t i = (next + k) % MAX_SERVOS;
+    if (watches[i].on) { w = &watches[i]; next = i + 1; break; }
+  }
+  if (!w) return;
+  lastRead = millis();
+
+  uint8_t r[6];   // 56-57 position, 58-59 speed, 60-61 load
+  ServoStatus_t st = servo.general_read(w->id, 56, r, sizeof(r));
+  if (st.error_bits.bit_rx || st.error_bits.bit_tx) return;
+  unsigned long now = millis();
+  uint16_t rawPos = r[0] | (r[1] << 8), rawLoad = r[4] | (r[5] << 8);
+  int16_t pos = (rawPos & 0x8000) ? -(int16_t)(rawPos & 0x7FFF) : (int16_t)rawPos;          // sign in bit 15
+  int16_t load = (rawLoad & 0x400) ? -(int16_t)(rawLoad & 0x3FF) : (int16_t)(rawLoad & 0x3FF);   // sign in bit 10
+  int16_t dist = abs(w->goal - pos);
+
+  if (dist <= WATCH_DONE_STEPS) { w->on = false; return; }
+  if (w->best < 0 || dist <= w->best - w->steps) {
+    w->best = dist;
+    w->progressAt = now;
+    return;
+  }
+  if (now - w->progressAt < w->ms) return;
+
+  w->on = false;
+  bool cut = abs(load) >= w->load;
+  if (cut) servo.disable_torque(w->id);
+  JsonDocument out;
+  out["type"] = "stall";
+  out["id"] = w->id;
+  out["pos"] = pos;
+  out["goal"] = w->goal;
+  out["load"] = load;
+  out["cut"] = cut ? 1 : 0;
+  sendJson(out);
+}
+
 void handleMove(JsonDocument &doc) {
   JsonArray ids = doc["ids"];
   JsonArray pos = doc["pos"];
@@ -70,6 +141,7 @@ void handleMove(JsonDocument &doc) {
     int16_t speed = valueAt(doc["speed"].as<JsonVariantConst>(), i, 1000);
     servo.enable_torque(id);
     posEx(id, acc, speed, p);
+    watchStart(id, p, doc["stall"].as<JsonArrayConst>());
     delay(20);
   }
 
@@ -588,6 +660,9 @@ void handleLine(const char *text) {
     return;
   }
   const char *cmd = doc["cmd"] | "";
+  if (strcmp(cmd, "move") != 0 && strcmp(cmd, "read") != 0 && strcmp(cmd, "regs") != 0) {
+    for (JsonVariantConst id : doc["ids"].as<JsonArrayConst>()) watchStop(id.as<uint8_t>());   // something else drives it now
+  }
   if (strcmp(cmd, "move") == 0) handleMove(doc);
   else if (strcmp(cmd, "read") == 0) handleRead(doc);
   else if (strcmp(cmd, "clear_offsets") == 0) handleClearOffsets(doc);
@@ -628,4 +703,5 @@ void loop() {
       sendErr("line too long");
     }
   }
+  watchPoll();
 }
